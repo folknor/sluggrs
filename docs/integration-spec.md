@@ -354,12 +354,16 @@ For each visible vector glyph, compute from `GlyphEntry`:
 ### 4. Upload and draw
 
 Upload instance buffer via staging belt (same pattern as cryoglyph).
-Set pipeline, bind groups (atlas textures + viewport uniform), vertex
+Set pipeline, bind groups (atlas storage buffer + viewport uniform), vertex
 buffer. Draw instanced triangle strips: 4 vertices × instance_count.
 
-The atlas storage binding is visible to both vertex and fragment stages. This
-requires `wgpu::DownlevelFlags::VERTEX_STORAGE`; baseline WebGPU provides it,
-while GLES-style adapters without vertex storage are unsupported.
+Iced must check for both `wgpu::DownlevelFlags::VERTEX_STORAGE` and
+`wgpu::DownlevelFlags::FRAGMENT_STORAGE` on the adapter before creating a
+`Cache`. The device must enable at least one storage buffer per shader
+stage and provide enough capacity for a nonempty atlas. Select the raster
+renderer when these requirements fail. See the
+[core GPU contract](../reference/core-api.md#gpu-abi-documented-data-no-wgpu-types)
+for the binding layout and upload rules.
 
 ## Changes to iced
 

@@ -5,7 +5,7 @@
 struct Params {
     screen_size: vec2<f32>,
     scroll_offset: vec2<f32>,
-    flags: u32,       // bit 0: enable MSAA+stem darkening
+    flags: u32,       // bit 0: small-size supersampling and mono stem darkening
     enhanced_contrast: f32,
     gamma_ratios: vec4<f32>,
 }
@@ -13,7 +13,7 @@ struct Params {
 @group(0) @binding(0) var<uniform> params: Params;
 const INV_UNITS: f32 = 0.25; // 1.0 / 4.0 units_per_em
 // Universal per-glyph header size in packed texels. Must match
-// GLYPH_HEADER_TEXELS in text_atlas.rs (and the demo's standalone copy).
+// GLYPH_HEADER_TEXELS in atlas.rs (and the demo's standalone copy).
 // Layout: em_rect (2 texels raw f32), band_transform (2 texels raw f32),
 // packed band maxima + reserved (1 texel).
 const GLYPH_HEADER_TEXELS: u32 = 5u;

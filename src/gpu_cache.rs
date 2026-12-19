@@ -66,6 +66,11 @@ pub(crate) struct BorderPipelineState {
 }
 
 impl Cache {
+    /// Create the vector cache on a device with vertex and fragment storage.
+    ///
+    /// The host checks both downlevel flags on the adapter before creating
+    /// this cache. The enabled device limits must allow at least one
+    /// storage buffer per shader stage.
     pub fn new(device: &Device) -> Self {
         let shader = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("sluggrs shader"),
@@ -108,14 +113,11 @@ impl Cache {
             ],
         };
 
-        // Bind group 0: unified glyph storage buffer
+        // Bind group 1: unified glyph storage buffer
         let atlas_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sluggrs atlas bind group layout"),
             entries: &[BindGroupLayoutEntry {
                 binding: 0,
-                // Requires wgpu::DownlevelFlags::VERTEX_STORAGE. Baseline
-                // WebGPU supports it; GLES-style adapters without vertex
-                // storage are unsupported.
                 visibility: ShaderStages::VERTEX | ShaderStages::FRAGMENT,
                 ty: BindingType::Buffer {
                     ty: BufferBindingType::Storage { read_only: true },
@@ -126,7 +128,7 @@ impl Cache {
             }],
         });
 
-        // Bind group 1: screen resolution uniform
+        // Bind group 0: screen resolution uniform
         let uniforms_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sluggrs uniforms bind group layout"),
             entries: &[BindGroupLayoutEntry {
@@ -141,7 +143,7 @@ impl Cache {
             }],
         });
 
-        // Shader layout: group 0 = params uniform, group 1 = textures
+        // Shader layout: group 0 = params uniform, group 1 = atlas storage
         let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("sluggrs pipeline layout"),
             bind_group_layouts: &[Some(&uniforms_layout), Some(&atlas_layout)],

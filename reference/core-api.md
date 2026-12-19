@@ -1,21 +1,13 @@
-# sluggrs core API redesign
-
-Status: design settled with the codex sparring partner (no remaining
-correctness disagreement). Transient note; the settled contract moves to
-`reference/` when implemented.
-
-Goal: serve GPUI v0.3.0's glyph-level request
-(`/home/folk/Programs/gpui/docs/sluggrs-integration.md`) and the iced fork
-(wgpu 30, hecrj cosmic-text, cannot move) from one codebase.
+# Sluggrs core contract
 
 ## Packages
 
 Cargo workspace:
 
-- `sluggrs` - the core. No wgpu, no cosmic-text. skrifa, bytemuck, rustc-hash,
-  log, hotpath. Owns fonts, glyph preparation, the CPU atlas image, the
+- `sluggrs` - the core. No production dependency on wgpu or cosmic-text. skrifa, bytemuck, rustc-hash,
+  hotpath. Owns fonts, glyph preparation, the CPU atlas image, the
   frame protocol, instance construction, the WGSL and the documented GPU ABI.
-- `sluggrs-iced` - the iced adapter. wgpu 30 + hecrj cosmic-text. Today's
+- `sluggrs-iced` - the iced adapter. wgpu 30 + hecrj cosmic-text. Owns the
   `TextRenderer` / `TextAtlas` / `TextArea` / `Viewport` / `Cache` API,
   the swash raster fallback, decorations (border prep, border shader,
   ring, shadow, blur), and the wgpu objects. The iced fork depends on this.
@@ -23,6 +15,8 @@ Cargo workspace:
 GPUI depends on `sluggrs` only and owns every GPU object with its wgpu 31.
 
 ## Fonts
+
+The default `Atlas<()>` is `Send` and can be shared through a mutex.
 
 - `FontKey(u64)`: caller-chosen, scoped to one `Atlas`.
 - `Atlas::register_font(key, data: Arc<dyn AsRef<[u8]> + Send + Sync>,
@@ -60,17 +54,19 @@ GPUI depends on `sluggrs` only and owns every GPU object with its wgpu 31.
   extracts and appends. `Overflow` is returned before admitting a glyph that
   cannot fit, so the host can route it to raster.
 - `Overflow` is transient: it is never cached, so the same key resolves
-  again (and may succeed) in a later frame.
+  again (and may succeed) in a later frame. An unregistered font returns
+  uncached `NotVector`. Resolving outside an open frame panics.
 - `seal() -> SealedFrame<'_> { atlas_id, layout_revision, used_bytes,
   image: &[u8] }`. A view BORROWING the atlas: the borrow ends before the
   next `begin_frame`/`compact_if_needed` (both take `&mut self`), so the host
-  stages its upload while the view is alive. No snapshot copy.
+  stages its upload while the view is alive.
 - A prepared draw may bind an allocation only if the atlas id and layout
   revision match AND the allocation's uploaded prefix covers every span the
-  draw references (each prepared draw records its max referenced end). A
-  revision match alone does not prove upload completeness. A draw may use the
-  full used prefix at prepare as a conservative bound. Hosts track, per GPU allocation, the layout revision and
-  uploaded prefix; a fresh allocation or a changed revision uploads from 0.
+  draw references. The sealed frame's `used_bytes` is the conservative
+  bound for draws built from that frame. Entries expose offsets without
+  lengths, so hosts using the public entry API use the full prefix.
+  Hosts track the layout revision and uploaded prefix per GPU allocation.
+  A fresh allocation or a changed revision uploads from 0.
   A layout revision change (compaction) or a capacity increase beyond the
   allocation requires a fresh allocation; the old one lives until the host
   drops it after its last submission. Same-allocation uploads are
@@ -81,7 +77,8 @@ GPUI depends on `sluggrs` only and owns every GPU object with its wgpu 31.
   retains the growth-based eligibility rule and also compacts under pressure
   when reclaimable space covers the smallest append shortfall in the epoch.
   A changing working set near the limit can trigger compaction on successive
-  trims.
+  trims. Growth eligibility uses the core's rounded capacity heuristic
+  independently of the host's allocation policy.
 - iced uses the explicit frame API for the main and group atlases.
   Standalone immediate prepare keeps a borrowed checkpoint per renderer
   until trim, so callers sharing the legacy usage epoch retain their
@@ -123,14 +120,13 @@ Per atlas (iced's main atlas and every group atlas alike), per frame:
    fill keys and the (owner, kind) supplement REQUIREMENTS it needs - never
    concrete descriptor offsets. If the atlas compacted since the stream was
    built, the stream is invalid and the renderer must prepare again (render
-   returns `RemovedFromAtlas` until it does, as today).
+   returns `RemovedFromAtlas` until it does).
 3. Border pre-pass across all renderers of the atlas, cached and fresh
    alike: aggregate requirements, admit replacements transactionally.
 4. Descriptor selection AFTER the pre-pass, for every stream including
    cached ones: each decorated instance takes the current (owner, kind)
    descriptor, and its border instances are rebuilt (cached streams cache
-   fill instances only, as the direct-hit path already rebuilds border
-   instances today). Only these final selections mark supplements used, so
+   fill instances only). Only these final selections mark supplements used, so
    a superseded descriptor is never selected for a new draw and is
    reclaimable at compaction. An earlier sealed draw may still use its
    original descriptor: the old span stays intact within the layout
@@ -150,9 +146,8 @@ Per atlas (iced's main atlas and every group atlas alike), per frame:
   extracted with the resolved face and variation location, sheared per
   outline for synthetic italic, and encoded as ordered `DRAW_SOLID`
   commands; union bounds computed after shear. Missing layer outlines are
-  skipped (today's behavior); zero drawable layers -> `NotVector`.
-- Admission validation replaces the shader's silent 64-command cut: command
-  count and stack depth are validated at upload against explicit limits
+  skipped. Zero drawable layers produces `NotVector`.
+- Admission validates command count and stack depth against explicit limits
   (separate limits for flat v0 programs and general v1); a program over
   limit is `NotVector`. The shader runs to the validated command end.
 - Semantic validation too: the encoder rejects (-> `NotVector`) any COLRv1
@@ -175,16 +170,27 @@ Per atlas (iced's main atlas and every group atlas alike), per frame:
   supersample blend below 16 ppem for mono and color alike; stem darkening
   is mono-only and also gated by bit 0. For color the filtering is
   PER LAYER: each DRAW's coverage is supersampled and blended by ppem first,
-  then composited source-over in command order - the closer match to the
-  old COLRv0 draw sequence. Glyph opacity is still one final multiply.
+  then composited source-over in command order. Glyph opacity is applied
+  once after compositing.
 
 ## GlyphInstance (64 bytes)
 
-screen_rect [f32;4], color [f32;4], glyph_offset u32, cmd_texels u32,
-depth f32, ppem f32, clip [f32;4]. ABI test kept.
+| Location | Byte offset | Format | Fields |
+| --- | --- | --- | --- |
+| 0 | 0 | Float32x4 | screen_rect (x, y, width, height) |
+| 1 | 16 | Float32x4 | color (straight RGBA) |
+| 2 | 32 | Uint32x2 | glyph_offset, cmd_texels |
+| 3 | 40 | Float32x2 | depth, ppem |
+| 4 | 48 | Float32x4 | clip (left, top, right, bottom) |
+
+`glyph_offset` and `cmd_texels` are in packed atlas texels of eight
+bytes each. `cmd_texels = 0` selects mono rendering.
+Depth is clip-space z with w = 1 and must be in [0, 1].
 
 - Clip: final framebuffer pixels, tested at the fragment center after
   `fwidth`, before the color branch, gating all software taps together.
+  The rectangle is half-open, `[left, right) x [top, bottom)`. Scroll
+  moves the quad while the clip stays fixed in framebuffer coordinates.
   "Unbounded" = `UNBOUNDED_CLIP` (finite bounds at -1e30 and 1e30). iced instances are unbounded;
   iced's `TextBounds` keeps its cull-only meaning and iced's scissor.
   Border/ring instances carry the same clip as their fill.
@@ -205,56 +211,51 @@ depth f32, ppem f32, clip [f32;4]. ABI test kept.
   space, after paint decoding.
 - Foreground paint (palette index 0xFFFF, including gradient stops) uses the
   instance RGB with the paint's own alpha. Palette RGB stays straight until
-  coverage and paint alpha are applied (fixes today's v0 brush-alpha-on-RGB).
+  coverage and paint alpha are applied.
 - Instance alpha is glyph-wide opacity: one final multiply of the completed
   premultiplied composite, all four channels, for mono and color alike.
 - Output is premultiplied; hosts must use premultiplied blend factors.
-- iced adapter mapping is a COMPATIBILITY mapping, not an instance of the
-  working-space rule. iced picks the ColorMode (Accurate with gamma
-  correction / sRGB attachment, Web with web-colors) and its compositor may
-  fall back to another attachment format; the adapter follows iced's
-  ColorMode and never inspects the format.
-  - Accurate: foreground numbers pass through exactly as today (cosmic RGBA8
-    / 255) and palette passes through undecoded - both deliberate
-    compatibility exceptions preserving today's pixels.
-  - Web: the adapter decodes every color it supplies on the CPU with the
-    exact sRGB EOTF - fill foreground, Ring/border paint, shadow and blur
-    composite colors, raster vertex colors - and sets DECODE_PALETTE.
-    The border shader's own bit-1 decode of fill and ring RGB is removed
-    (it would decode twice). Raster fallback: mask glyphs use coverage times
-    the adapter-supplied (already decoded) paint, no bitmap decode. Color
-    bitmaps keep exactly today's representation - an Rgba8UnormSrgb texture
-    whose upload stores premultiplied texels and whose sampling hardware
-    decodes - with no shader-side decode added (decoding again would
-    double-decode premultiplied data).
-  Intended pixel changes vs today, re-approved in the visual snapshots:
-  Web mode uses the exact EOTF instead of pow(2.2), feeds decoded RGB to
-  stem darkening, and decodes COLRv1
-  palette (today undecoded); color glyphs gain the small-size supersample;
-  COLRv1 foreground now uses the instance color (today white); COLRv0
-  overlapping layers fade once.
+- The iced adapter follows iced's ColorMode across attachment formats.
+  - Accurate passes foreground numbers through as cosmic RGBA8 / 255
+    and uses palette values as encoded in the font.
+  - Web decodes fill foreground, ring and border paint, shadow and blur
+    composite colors, and raster vertex colors on the CPU with the exact
+    sRGB EOTF. It also sets DECODE_PALETTE for the font palette. The border
+    shader consumes the decoded paint directly.
+  - Raster masks multiply coverage by the adapter-supplied paint. In both
+    modes, color bitmaps use a premultiplied Rgba8UnormSrgb texture, with
+    decoding handled by texture sampling.
 - GPUI: sprite path passes HSL->RGB numbers straight with no decode, so
   GPUI uses sRGB working space, DECODE_PALETTE off, foreground numbers as
   GPUI's sprite shader computes them, and premultiplied blend.
 
 ## GPU ABI (documented data, no wgpu types)
 
-- WGSL source(s) and entry points (`vs_main`, `fs_main`), triangle strip,
+- `SIMPLE_SHADER_WGSL` and entry points (`vs_main`, `fs_main`), triangle strip,
   4 vertices per instance, instance step mode.
-- Instance attribute table: offsets and formats.
+- Use the instance attribute table above with a 64-byte stride.
 - Group 0 binding 0: the 48-byte `Params` uniform, vertex + fragment
   visibility. Screen size and scroll offset are at 0 and 8, flags at 16,
   enhanced contrast at 20, and gamma ratios at 32. Bit 0 controls
   SMALL_SIZE_AA for mono and color coverage, bit 1
   controls DECODE_PALETTE, and bit 2 enables GPUI contrast/gamma and
   replaces mono stem darkening while leaving supersampling under bit 0.
-- Group 1 binding 0: read-only storage buffer, vertex + fragment.
-- Capability: storage buffers readable in vertex and fragment stages; the
-  host checks and otherwise uses raster.
+- Group 1 binding 0: read-only storage buffer (`array<i32>`), vertex +
+  fragment. Upload the sealed image verbatim. The core owns its internal
+  encoding.
+- The host checks for one readable storage buffer in both the vertex and
+  fragment stages before creating the vector pipeline. In wgpu, check
+  `VERTEX_STORAGE | FRAGMENT_STORAGE` on the adapter's downlevel flags.
+  The enabled device limits must permit at least one storage buffer per
+  stage and provide a nonzero usable atlas budget. With wgpu 31, check the
+  vertex and fragment limits as well as the common per-stage limit.
+  Hosts use raster when this requirement fails. In iced, the fork owns
+  adapter selection and routing before constructing `sluggrs::Cache`,
+  which receives the device only.
 - Blend: premultiplied alpha. Sample count: any; the shader is
   sample-count agnostic.
 
-## GPUI requirements handed back
+## GPUI integration
 
 - Resolve and lower in a pass before batching and upload; route
   `NotVector` / `Overflow` to sprites; choose vector/raster tie order at
@@ -263,24 +264,10 @@ depth f32, ppem f32, clip [f32;4]. ABI test kept.
 - Seal once per frame after all resolves, then upload per the allocation
   rules, then draw.
 
-## Implementation items
+## Standalone acceptance
 
-Worked in order, one implementer each, one green commit each. Remove an
-item's entry here once it lands; delete this document when the last lands
-(its settled contract having moved to `reference/` in core-6).
-
-- **core-6 GPU contract and acceptance.** The contract and ABI written to
-  `reference/`, the capability requirement, and the acceptance example
-  below. Also a compile-time guarantee that `sluggrs::Atlas` is `Send`:
-  GPUI holds it as `Arc<Mutex<sluggrs::Atlas>>` shared by window and
-  renderer (`/home/folk/Programs/gpui/docs/vector-glyphs.md`), and nothing
-  asserts it today.
-
-## Acceptance
-
-A `sluggrs` core example with no cosmic-text and its own wgpu (dev-dep):
-register a font from bytes, map chars with skrifa, place with advances,
-resolve, seal, upload into a buffer it owns, draw two clip rects in a pass
-it owns. Plus: the iced API rebuilt on the core with the existing tests,
-visual snapshots (re-approved where the color/coverage changes are
-intended) and the GPU-gated suite passing.
+Run `brokkr run --debug core_atlas` from the workspace root. The example
+uses the core with wgpu 31, maps characters and advances with skrifa,
+uploads a sealed atlas into its own buffer, and renders two clipped copies
+of the text. It reads the offscreen target back and checks for coverage in
+both rectangles and for paint escaping either rectangle.

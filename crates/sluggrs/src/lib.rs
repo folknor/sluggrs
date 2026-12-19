@@ -99,6 +99,12 @@ pub struct Params {
 
 const _: () = assert!(std::mem::size_of::<Params>() == 48);
 
+// Hosts share the default atlas across threads through a mutex.
+const _: fn() = {
+    fn require_send<T: Send>() {}
+    require_send::<Atlas>
+};
+
 const _: () = assert!(std::mem::size_of::<GlyphInstance>() == 64);
 
 #[cfg(test)]

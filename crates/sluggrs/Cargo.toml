@@ -15,5 +15,9 @@ hotpath.workspace = true
 skrifa.workspace = true
 rustc-hash = "2"
 
+[dev-dependencies]
+pollster = "1"
+wgpu = "31"
+
 [lints]
 workspace = true
