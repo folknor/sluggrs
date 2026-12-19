@@ -4,6 +4,6 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-iced = { path = "../../repos/iced", default-features = false, features = [
+iced = { git = "https://github.com/folknor/iced.git", branch = "sluggrs", default-features = false, features = [
     "wgpu", "tokio", "lazy", "advanced", "wayland", "x11",
 ] }

@@ -433,7 +433,7 @@ while GLES-style adapters without vertex storage are unsupported.
 
 ```diff
 -cryoglyph = { git = "https://github.com/iced-rs/cryoglyph.git", rev = "1d68895..." }
-+sluggrs = { path = "../../../sluggrs" }  # or git dep
++sluggrs = { git = "https://github.com/folknor/sluggrs.git", rev = "..." }
 ```
 
 ### `iced/wgpu/Cargo.toml`

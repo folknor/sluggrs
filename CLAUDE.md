@@ -115,29 +115,32 @@ Baseline (RTX 3080, 92 glyphs): CPU prepare 753us, GPU render 11us
 
 ## iced integration
 
-`repos/iced/` is the canonical checkout. Branch `sluggrs`, with `text.rs`
-swapped from cryoglyph to sluggrs (cryoglyph is removed from the workspace
-entirely). To test in ratatoskr, point its iced dependency at the fork.
+The iced fork (`folknor/iced`, branch `sluggrs`) has `text.rs` swapped from
+cryoglyph to sluggrs (cryoglyph is removed from the workspace entirely).
+sluggrs does not depend on iced at all - the link runs one way, from the
+fork to sluggrs - so sluggrs does not host the iced checkout and nothing
+here builds against it. Downstream projects (e.g. ratatoskr) point their
+iced dependency at the fork.
 
-Remotes in `repos/iced/` are named unusually - check before pulling:
-- `origin` = `squidowl/iced`, branch `arboard-full-patch` (**upstream**)
+Remotes in the iced checkout are named unusually - check before pulling:
+- `origin` = `squidowl/iced` (**upstream**)
 - `fork` = `folknor/iced`, branch `sluggrs` (ours)
 
 So `git pull` there pulls from *upstream*, not the fork.
 
-### The path dependency
+### The sluggrs dependency
 
-iced's `Cargo.toml` uses `sluggrs = { path = "../../../sluggrs" }`. That
-resolves only from a checkout exactly three levels below `/home/folk/Programs`,
-i.e. `repos/iced/`. A clone anywhere else - e.g. `/home/folk/Programs/iced` -
-resolves to `/home/sluggrs` and fails to build.
+The fork's workspace `Cargo.toml` pins sluggrs by git rev:
+`sluggrs = { git = "https://github.com/folknor/sluggrs.git", rev = "..." }`.
+A sluggrs change reaches iced only after it is pushed and the rev in the
+fork is bumped. To test unpushed sluggrs work, the building workspace can
+override the source locally with
+`[patch."https://github.com/folknor/sluggrs.git"]` pointing at the local
+checkout - `[patch]` only applies in the root workspace, so it goes in the
+downstream app, not in iced.
 
-`repos/iced/` is the **only** iced checkout, and the one downstream projects
-point their iced dependency at. Don't make a second one - `research/` briefly
-held a shallow copy and it only caused confusion about which tree was live.
-
-Because it's a path dep and not a git rev, iced always sees the working tree
-of the local sluggrs checkout. No push or rev bump needed to test a change.
+Whenever sluggrs moves to new wgpu or cosmic-text versions to follow iced,
+push it and bump the rev in the fork.
 
 ### Catching up with upstream
 

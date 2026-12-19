@@ -20,7 +20,7 @@ Generalize text borders into ordered text decorations: outline-only
   composite. `prepare` now takes `&mut CommandEncoder` and CALLERS MUST
   SUBMIT IT - preparing into one encoder and rendering into another
   silently drops every blur pass.
-- TODO: `repos/iced` constructs `TextArea` without the decorations field
+- TODO: the iced fork constructs `TextArea` without the decorations field
   and has not compiled against sluggrs HEAD since the border feature
   landed. It needs `decorations: &[]`.
 
@@ -280,8 +280,8 @@ consumes) and leaves submission ordering with the caller. Creating a
 private encoder inside `prepare` is possible but forfeits that ordering
 against unsubmitted caller work; rejected.
 
-The iced fork in `repos/iced/` calls this surface and must be updated to
-match. It is a path dependency, so no rev bump is involved.
+The iced fork calls this surface and must be updated to match. It pins
+sluggrs by git rev, so the rev must be bumped once this lands and is pushed.
 
 Correctness details:
 

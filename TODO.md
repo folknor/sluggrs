@@ -1,6 +1,6 @@
 # TODO
 
-## iced fork (`repos/iced/`, branch `sluggrs` on `folknor/iced`)
+## iced fork (branch `sluggrs` on `folknor/iced`)
 
 Cleanup opportunities in `wgpu/src/text.rs` - cryoglyph heritage and dual-pipeline leftovers.
 

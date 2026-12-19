@@ -35,7 +35,8 @@ resolution-independent, no texture atlas needed.
   targets (email-client scale, mixed-locale, GPU timing)
 - `tests/` - Spike tests and unit tests (GPU-only tests are ignored by default)
 - `docs/` - Design docs, investigation log, integration spec
-- `repos/` - gitignored checkouts of iced, cosmic-text, cryoglyph for reference
+- `repos/` - gitignored reference checkouts (cosmic-text, cryoglyph, ...).
+  The iced fork does not live here; it depends on sluggrs by git rev.
 - `research/` (gitignored) - reference repos and docs: Slug reference shaders,
   fontations, cosmic-text, vello, mesa, wgpu-naga, gpuweb spec, Vulkan spec,
   NVIDIA shader guides, JCGT paper, and other Slug implementations.

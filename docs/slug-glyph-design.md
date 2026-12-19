@@ -48,7 +48,7 @@ Current:
 
 Proposed:
   app → our-fork/iced (git)
-          → iced_wgpu → sluggrs (git or path dep) → wgpu 28
+          → iced_wgpu → sluggrs (git rev) → wgpu
 ```
 
 ### What changes in iced
