@@ -120,10 +120,8 @@ The hot functions carry `#[hotpath::measure]`: outline extraction, band
 building, the core's mono glyph commit and the adapter's record pass.
 Search for the attribute for the current set.
 
-Runs go to the per-user bench store / results server, not to git.
-`.brokkr/results.db` holds the history from the retired `brokkr hotpath`
-command; it stays committed but new runs no longer land in it. A run on a
-dirty tree is stored but marked dirty and never compared, so commit before
+Runs go to the per-user bench store / results server, not to git. A run on
+a dirty tree is stored but marked dirty and never compared, so commit before
 benchmarking anything you want to compare.
 
 Each example's `key=value` stderr lines land in the run's `record.kv`

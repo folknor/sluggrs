@@ -1,8 +1,7 @@
 # Keep source, shaders, and text fixtures on LF across platforms.
 * text=auto eol=lf
 
-# Preserve snapshot images, embedded fonts, and the benchmark results database.
+# Preserve snapshot images and embedded fonts.
 *.png binary
 *.otf binary
 *.ttf binary
-/.brokkr/results.db binary

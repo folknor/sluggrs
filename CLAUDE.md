@@ -27,12 +27,11 @@ Do not use your Memory functionality. Durable context belongs in CLAUDE.md or th
 ### Git commit rules
 
 - Always run `brokkr fmt` before a commit.
-- Never commit markdown changes and/or `.brokkr/results.db` alone. Bundle
-  them with upcoming code commits.
-- When committing other changes: always tag along markdown files and
-  `.brokkr/results.db` if dirty. (`sidecar.db` stays out of git - way too
-  large - which is why `.gitignore` un-ignores only `results.db` from
-  `.brokkr/`.)
+- Never commit markdown changes alone. Bundle them with upcoming code
+  commits.
+- When committing other changes: always tag along dirty markdown files.
+  `.brokkr/` stays out of git entirely; bench results live in the bench
+  store.
 - Write substantive engineering-focused commit messages.
 - Has `Cargo.lock` changed? Commit it.
 - Never `git push` unless the user explicitly asks. Stop after the commit.
