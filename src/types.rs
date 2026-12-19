@@ -149,7 +149,7 @@ impl std::error::Error for DecorationError {}
 /// Check the constraints the execution model imposes on a decoration list.
 ///
 /// Convenience wrapper for callers who want to check ahead of time; `prepare`
-/// validates the RESOLVED list instead, via [`validate_physical`].
+/// validates the RESOLVED list instead, via the internal `validate_physical`.
 pub fn validate_decorations(decorations: &[TextDecoration]) -> Result<(), DecorationError> {
     let resolved: Vec<PhysicalDecoration> = decorations
         .iter()

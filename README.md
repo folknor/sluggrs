@@ -1,14 +1,6 @@
 # sluggrs
 
-GPU vector text rendering using the [Slug algorithm](https://terathon.com/blog/decade-slug.html). Evaluates quadratic bezier curves per-pixel in fragment shaders - resolution-independent, no texture atlas needed.
-
-The `sluggrs-iced` package is a drop-in replacement for [cryoglyph](https://github.com/iced-rs/cryoglyph) in the [iced](https://github.com/iced-rs/iced) GUI framework's wgpu text rendering pipeline.
-
-
-The workspace also provides the `sluggrs` core package with outline extraction,
-band building, glyph preparation, and the vector shader. The adapter owns
-the wgpu and cosmic-text integration, including shaping inputs, atlas uploads,
-and raster fallback.
+GPU vector text rendering with the [Slug algorithm](https://terathon.com/blog/decade-slug.html). Glyph outlines are uploaded to the GPU as quadratic Bezier curves, and the fragment shader evaluates them per pixel to compute coverage. There is no bitmap atlas for vector glyphs: one cached outline serves every size.
 
 <div align="center">
 <img src="docs/public/sluggrs.png" alt="sluggrs screenshot" />
@@ -17,50 +9,58 @@ and raster fallback.
 
 Built with LLMs. See [LLM.md](LLM.md).
 
-## How it works
+## Packages
 
-Traditional text renderers (cryoglyph, glyphon) rasterize glyphs to bitmaps on the CPU, pack them into a GPU texture atlas, and draw textured quads. This works but has downsides: atlas memory pressure, re-rasterization on scale changes, and pixel-locked rendering.
+The repository is a Cargo workspace with two packages:
 
-sluggrs takes a different approach: glyph outlines (quadratic bezier curves) are uploaded to the GPU as control point data. The fragment shader evaluates these curves per-pixel to determine coverage, producing resolution-independent rendering with zero atlas overhead for vector glyphs.
+- **`sluggrs`** (`crates/sluggrs`) - the core. It depends on neither wgpu nor cosmic-text. It owns font registration, glyph outline extraction, band building, the CPU-side glyph atlas and its per-frame protocol, instance construction, and the WGSL shader. The GPU side is a documented contract, not wgpu objects: the host creates and owns every buffer, bind group and pipeline, so the core works with whatever wgpu version the host uses.
+- **`sluggrs-iced`** (the root package) - a drop-in replacement for [cryoglyph](https://github.com/iced-rs/cryoglyph) in [iced](https://github.com/iced-rs/iced)'s wgpu text pipeline, built on the core. It keeps cryoglyph's API (`Cache`, `TextAtlas`, `TextRenderer`, `Viewport`, `TextArea`) on wgpu 30 and cosmic-text, and adds the raster fallback for bitmap glyphs and the text decorations (outline, ring, shadow, blurred shadow).
 
-Key advantages:
-- **Resolution independent** - one cached outline serves all sizes
-- **No atlas pressure** - vector data is ~100x smaller than bitmaps
-- **Clean at any scale** - no rasterization artifacts at fractional DPI
-- **Same API** - matches cryoglyph's interface for iced integration
+The two current consumers are an [iced fork](https://github.com/folknor/iced/tree/sluggrs), which depends on `sluggrs-iced`, and [GPUI](https://github.com/zed-industries/gpui), whose wgpu renderer uses the core directly on its own wgpu.
 
-## Status
+## Using the core
 
-Work in progress. The core rendering pipeline is functional and tested in production via [ratatoskr](https://github.com/folknor/ratatoskr):
-- Outline extraction from any font (TrueType + CFF/OpenType) via [skrifa](https://github.com/googlefonts/fontations)
-- Cubic-to-quadratic subdivision for CFF fonts
-- Band acceleration structure for efficient per-pixel curve lookup
-- WGSL fragment shader with full Slug curve evaluation
-- Non-vector glyphs (color emoji, bitmap fonts) detected and classified - the [iced fork](https://github.com/folknor/iced/tree/sluggrs) routes these to cryoglyph's raster pipeline for two-pass rendering
-- Pressure-based trim/eviction matching cryoglyph's frame-boundary semantics
-- Retained prepared-text cache - skips glyph loop and GPU upload for unchanged text
-- cryoglyph-compatible API (Cache, TextAtlas, TextRenderer, Viewport)
-- Wired into iced's `text.rs` via [forked iced](https://github.com/folknor/iced/tree/sluggrs)
+A host registers fonts under keys of its choosing, then for each frame:
+
+1. `begin_frame()`
+2. `resolve(&OutlineKey)` for each glyph it draws, which returns a vector glyph entry, `NotVector` (draw it some other way), or `Overflow` (the atlas byte budget is full this frame)
+3. builds one 64-byte `GlyphInstance` per vector glyph, each with its own clip rect
+4. `seal()`, which returns the atlas image to upload into a storage buffer the host owns
+5. draws with the core's shader, then calls `compact_if_needed()` between frames
+
+[`reference/core-api.md`](reference/core-api.md) is the binding contract: the frame protocol, buffer and upload rules, instance layout, color contract and GPU ABI. [`crates/sluggrs/examples/core_atlas.rs`](crates/sluggrs/examples/core_atlas.rs) is a complete host in one file, with no cosmic-text: it registers a font, lays out glyphs, resolves and seals, uploads into its own buffer, and draws into its own pass with two clip rects.
+
+## Features
+
+- Outlines from TrueType and CFF/OpenType fonts via [skrifa](https://github.com/googlefonts/fontations), with cubic-to-quadratic subdivision for CFF
+- Variable font coordinates and synthetic italic in the glyph key
+- Color glyphs: COLRv0 and COLRv1 both compile to one validated command program per glyph, drawn as a single instance. Paint graphs the shader cannot reproduce exactly fall back to the host's raster path
+- Band acceleration structure for per-pixel curve lookup
+- Small-size supersampling and stem darkening, plus an optional contrast and gamma coverage step
+- Per-instance clipping in framebuffer pixels
+- A bounded atlas with pressure-based compaction and a CPU cache for evicted glyphs
+- In `sluggrs-iced`: retained per-area caches that skip the glyph loop and the upload for unchanged text, raster fallback for bitmap glyphs, and text decorations
 
 ## Performance
 
-Measured on an RTX 3080 at 1920x1080 with an email-client workload (5 text areas, ~8000 glyph instances, ~160 distinct glyphs, mixed 10-20px sizes, SansSerif + Monospace).
+Measured on an RTX 3080 at 1920x1080 with an email-client workload (5 text areas, about 8000 glyph instances, about 160 distinct glyphs, mixed 10-20 px sizes, sans-serif and monospace), through the iced API, before the core/adapter split:
 
-**Steady-state (static text):** prepare takes ~5µs per frame - the retained cache detects unchanged text and skips both the glyph loop and GPU upload entirely. GPU fragment shader render: ~100µs.
+- **Static text:** prepare takes about 5 µs per frame, because the retained cache skips the glyph loop and the upload. Fragment shading takes about 100 µs.
+- **Scrolling:** about 36 µs per frame. Cached instances are moved and re-culled without touching font data.
+- **New text:** about 2 ms for 160 distinct glyphs, or about 13 µs per glyph for extraction, banding and upload.
+- **Memory:** about 4.8 KB of storage buffer per distinct glyph, shared by all sizes.
 
-**Scrolling:** ~36µs per frame. Cached instances are position-adjusted and re-culled without rebuilding from font data.
+## Development
 
-**Cold start (new text):** ~2ms for 160 distinct glyphs (~13µs per glyph for outline extraction, band building, and GPU upload). Subsequent frames with the same text hit the retained cache.
-
-**Memory:** ~4.8KB per distinct glyph in GPU storage buffer. Resolution-independent - the same cached glyph data serves all sizes without re-upload.
+Builds, tests, benchmarks and visual snapshots all run through `brokkr`. See [AGENTS.md](AGENTS.md).
 
 ## Acknowledgements
 
 - [Eric Lengyel](https://terathon.com/) for the Slug algorithm, the [JCGT paper](http://jcgt.org/published/0006/02/02/), and dedicating the [patent](https://terathon.com/blog/decade-slug.html) to the public domain
-- [Slug reference shaders](https://github.com/EricLengyel/Slug) (MIT license) - the WGSL shaders in this crate are translated from the HLSL reference
-- [iced](https://github.com/iced-rs/iced) and [cryoglyph](https://github.com/iced-rs/cryoglyph) / [glyphon](https://github.com/grovesNL/glyphon) for the text rendering API design that sluggrs targets
-- [cosmic-text](https://github.com/pop-os/cosmic-text) for shaping, layout, and font system integration
-- [skrifa](https://github.com/googlefonts/fontations) (part of Google Fonts' fontations) for glyph outline extraction
+- [Slug reference shaders](https://github.com/EricLengyel/Slug) (MIT license), from whose HLSL the WGSL here is translated
+- [iced](https://github.com/iced-rs/iced) and [cryoglyph](https://github.com/iced-rs/cryoglyph) / [glyphon](https://github.com/grovesNL/glyphon) for the text rendering API `sluggrs-iced` targets
+- [cosmic-text](https://github.com/pop-os/cosmic-text) for shaping, layout and the font system in the iced adapter
+- [skrifa](https://github.com/googlefonts/fontations), part of Google Fonts' fontations, for outline extraction
 
 ## License
 

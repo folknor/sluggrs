@@ -7,7 +7,6 @@ bench_lib = "bench/lib"
 # snapshot.rs also carries runic fixture text.
 [gremlins]
 exclude = [
-    "docs/emoji-fallback-spec.md",
     "examples/email_bench.rs",
     "examples/emoji_test",
     "examples/snapshot.rs",
@@ -75,6 +74,19 @@ fonts = [
 
 [test]
 debug = true
+default_profile = "default"
+
+[test.profiles.default]
+description = "Edit loop: the workspace and the standalone core"
+sweeps = ["workspace", "core"]
+
+# GPU-gated tests are #[ignore]d so a plain check runs without a GPU. All of
+# them live in the adapter; the core has none, so a workspace-wide ignored run
+# would fail on the core sweep's empty selection.
+[test.profiles.gpu]
+description = "Adapter tests including the GPU-gated ones: brokkr check --profile gpu"
+sweeps = ["adapter"]
+include_ignored = true
 
 [[check]]
 name = "workspace"
@@ -85,6 +97,23 @@ name = "workspace"
 name = "core"
 packages = ["sluggrs"]
 feature_unification = "selected"
+
+# The adapter alone, for the gpu profile.
+[[check]]
+name = "adapter"
+packages = ["sluggrs-iced"]
+
+# Each member's production targets resolved alone (the cargo install /
+# downstream-dependency boundary), so neither library can compile only
+# because its sibling enables a feature on a shared dependency. Two small
+# libraries, so it runs on every check rather than only under a gate.
+[member_check]
+when = "always"
+targets = ["lib"]
+
+# Rustdoc is the one compiler pass clippy and the tests skip; without this its
+# lints, broken intra-doc links included, are never evaluated.
+[rustdoc]
 
 # Explicit check sweeps replace the implicit all-features sweep. Compile both
 # profiling modes, including examples, while running tests in the default shape.

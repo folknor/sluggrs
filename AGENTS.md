@@ -33,18 +33,22 @@ resolution-independent, no texture atlas needed.
 - `examples/email_bench.rs`, `email2_bench.rs`, `gpu_bench.rs` - Benchmark
   targets (email-client scale, mixed-locale, GPU timing)
 - `tests/` - Spike tests and unit tests (GPU-only tests are ignored by default)
-- `docs/` - Design docs, investigation log, integration spec
-- `repos/` - gitignored reference checkouts (cosmic-text, cryoglyph, ...).
-  `repos/iced` is a read-only inspection copy of the iced fork
-  (`folknor/iced`, branch `sluggrs`): see `wgpu/src/text.rs` for how iced
-  drives sluggrs. The fork is developed elsewhere; never edit or build it here.
-- `research/gpui` - GPUI (`zed-industries/gpui`) pinned at tag `v0.3.0`, the
-  second consumer. Its wgpu renderer is `crates/gpui_renderer_wgpu`; glyphs
-  are painted through `Window::paint_glyph` in `crates/gpui/src/window.rs`
-  and drawn from the closed `Primitive` enum in `crates/gpui/src/scene.rs`.
-- `research/` (gitignored) - reference repos and docs: Slug reference shaders,
-  fontations, cosmic-text, vello, mesa, wgpu-naga, gpuweb spec, Vulkan spec,
-  NVIDIA shader guides, JCGT paper, and other Slug implementations.
+- `reference/` - `core-api.md` (the core contract and GPU ABI) and
+  `iced-adapter.md` (how the adapter maps onto iced)
+- `docs/public/` - the README screenshot
+- `research/` (gitignored) - reference checkouts and docs: Slug reference
+  shaders, fontations, cosmic-text, cryoglyph, glyphon, vello, mesa,
+  wgpu-naga, gpuweb spec, Vulkan spec, NVIDIA shader guides, JCGT paper, and
+  other Slug implementations. Two of them are the consumers:
+  - `research/iced` - read-only inspection copy of the iced fork
+    (`folknor/iced`, branch `sluggrs`): see `wgpu/src/text.rs` for how iced
+    drives sluggrs. The fork is developed elsewhere; never edit or build it
+    here. Its `origin` is upstream squidowl; update it with
+    `git fetch fork` and a reset to `fork/sluggrs`, never `git pull`.
+  - `research/gpui` - GPUI (`zed-industries/gpui`) pinned at tag `v0.3.0`.
+    Its wgpu renderer is `crates/gpui_renderer_wgpu`; glyphs are painted
+    through `Window::paint_glyph` in `crates/gpui/src/window.rs` and drawn
+    from the closed `Primitive` enum in `crates/gpui/src/scene.rs`.
 
 ## brokkr
 
@@ -60,9 +64,9 @@ Wait and retry - the lock exists to prevent concurrent benchmark interference.
 
 ### Available in sluggrs
 ```sh
-brokkr check                                  # clippy + tests
+brokkr check                                  # clippy, rustdoc, tests, member check
 brokkr check -- --test glyph_pipeline_test    # run one test file
-brokkr check -- -- --ignored                  # run ignored (GPU-only) tests
+brokkr check --profile gpu                    # adapter tests including the GPU-gated ones
 brokkr bench                                  # list the declared benches
 brokkr bench render                           # uninstrumented timing, 3 iterations
 brokkr bench --hotpath render                 # per-function timing profile
@@ -102,12 +106,63 @@ Examples that set `alloc_features` include the feature-gated allocator in
 ### Verifying changes that can alter rendered output
 
 A plain `brokkr check` is not enough. Also run `brokkr visual --all` against the
-approved baselines, and the GPU-gated test suite (`brokkr check -- -- --ignored`).
-The ignored suite is not part of a plain `brokkr check`, and it holds tests a
-snapshot cannot catch - e.g. `tests/solver_regression_test.rs`, which pins the
+approved baselines, and the GPU-gated test suite (`brokkr check --profile gpu`).
+The GPU-gated tests are `#[ignore]`d, so a plain `brokkr check` skips them,
+and they hold tests a snapshot cannot catch - e.g.
+`tests/solver_regression_test.rs`, which pins the
 solver cancellation fix at an exact subpixel witness no snapshot scene hits.
 For performance work, profile with `brokkr bench --hotpath render` (or the
 relevant bench) and A/B with `brokkr bench --rounds`.
+
+## Profiling
+
+The hot functions carry `#[hotpath::measure]`: outline extraction, band
+building, the core's mono glyph commit and the adapter's record pass.
+Search for the attribute for the current set.
+
+Runs go to the per-user bench store / results server, not to git.
+`.brokkr/results.db` holds the history from the retired `brokkr hotpath`
+command; it stays committed but new runs no longer land in it. A run on a
+dirty tree is stored but marked dirty and never compared, so commit before
+benchmarking anything you want to compare.
+
+Each example's `key=value` stderr lines land in the run's `record.kv`
+(the render bench: `distinct_glyphs`, `cold_prepare_us`,
+`warm_prepare_avg_us`, `mixed_prepare_avg_us`, `buffer_bytes`,
+`gpu_text_render_us` and more). `brokkr results UUID` shows them.
+
+### Cross-commit A/B
+
+- `brokkr bench render` builds the example bare (no hotpath
+  instrumentation) and runs it 3 times - these uninstrumented walls are
+  the numbers to compare across commits. `--hotpath` and `--alloc` runs
+  pair only with their own kind.
+- `--commit <sha>` builds and benchmarks an old commit in a brokkr-managed
+  worktree, leaving the working tree alone. Worktrees are persistent (with
+  their own target dir, deliberately not the shared one); remove them with
+  `brokkr clean --worktrees` when done.
+- `brokkr bench --rounds 6 --commit A --commit B render` runs an
+  interleaved A/B (ABBA order); `brokkr results --invocation ID`
+  summarizes it.
+
+### GPU profiling
+
+Both CPU and GPU profiling run headless - no user interaction needed.
+
+- `brokkr bench render` measures CPU-side prepare AND GPU fragment shader
+  time via wgpu-profiler timestamp queries. Renders to an offscreen 1920x1080
+  texture. The `gpu_text_render_us` KV is stored in the run's record.
+  `brokkr bench gpu` is the dedicated fragment-shader timing bench.
+- `brokkr run demo` also emits `gpu_text_render_ms` to stderr on each
+  redraw (5 warmup frames at startup flush the profiler pipeline). A
+  window opens but GPU timing is captured automatically.
+- Requires TIMESTAMP_QUERY + TIMESTAMP_QUERY_INSIDE_PASSES wgpu features
+  (NVIDIA, AMD, Intel desktop all support these). Gracefully disabled if
+  unavailable.
+
+An early baseline, measured before the core/adapter split (RTX 3080, 92
+glyphs): CPU prepare 753us, GPU render 11us (headless offscreen) / 71us
+(windowed with compositor).
 
 ## Lints
 

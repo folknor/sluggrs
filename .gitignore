@@ -1,13 +1,13 @@
-repos
 research
 target
 data
+.maki
+.agents
 .codex
 .plans
 .claude
 notes/spar-loop
 .brokkr/*
-!.brokkr/results.db
 examples/fonts/TisaPro-Regular.otf
 examples/fonts/BerlingskeSerif-Regular.ttf
 examples/fonts/NotoColorEmoji*.ttf

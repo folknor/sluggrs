@@ -16,6 +16,72 @@ Cleanup opportunities in `wgpu/src/text.rs` - cryoglyph heritage and dual-pipeli
   after shaping, so retained reuse may never engage in production iced.
   Verify and fix in the fork; the sluggrs-side occurrence-keyed cache
   (shipped) only pays off once this is enabled. **deep review**
+- [ ] **Decorations field** - the fork constructed `TextArea` without
+  `decorations` when the decorations feature landed; it needs
+  `decorations: &[]`. Check whether that still holds at the fork's current
+  pin; otherwise it is folded into the iced#1 migration (explicit frame
+  sequencing, `package = "sluggrs-iced"`).
+
+## Decorations (outline, shadow, ring, blur)
+
+Shipped. The open holes and recorded trade-offs:
+
+- [ ] **Global raster tail** - `render()` collected every area's
+  raster-fallback glyphs and drew them AFTER all vector draws, so area A's
+  bitmap glyph lands over area B's fill. Decorations widen the
+  consequences (area B's shadow cannot sit beneath area B's raster glyph
+  while respecting A/B order) but did not create the bug. Fixing it means
+  per-area raster ranges inside the same ordered draw graph. Re-verify
+  against the renderer after the core split and frame sequencing before
+  working it. If decorations stay monochrome-vector-only, say so in the
+  API docs; that still does not repair cross-area raster ordering.
+- [ ] **Blur across depths** - a filtered shadow over an area whose glyphs
+  sit at DIFFERENT depths is split into one mask per depth, so each is
+  occluded at its own depth. Where two partitions' shadows overlap on
+  screen they composite source-over and read darker than a single blur of
+  the combined mask would. One composite quad carries one depth, so both
+  properties cannot hold; occlusion was judged the more visible error.
+  Partitions are ordered farthest-first so the result is deterministic.
+- [ ] **Unenforced encoder contract** - a caller who submits a different
+  encoder than the one blur masks were encoded into gets silently empty
+  shadows and no error.
+- [ ] **Solid underlay overlap at narrow borders** - the solid underlay is
+  not an exact disjoint partition where BOTH coverages are partial:
+  `f + o(1-f)` can exceed `o`. Under an idealized shared distance ramp,
+  `spread >= 1` physical pixel guarantees `o = 1` wherever `f > 0`, but
+  that bound does not transfer strictly to the shipped shaders (analytic
+  ray coverage plus extra samples on one side, approximate Euclidean
+  boundary distance on the other). The artifact concentrates at narrow
+  borders; the ideal threshold is one physical pixel times
+  `TextArea::scale`.
+- [Parked] WGSL `select` does not short-circuit, so the blur's
+  zero-extension still issues a texture fetch for every out-of-domain tap
+  and discards it. A cost, not a fault.
+
+Design rationale worth moving to `reference/` when the decorations get a
+reference doc (verify each point against the code first):
+
+- Blur is a true convolution (mask render + separable Gaussian at area
+  granularity), not a distance-field falloff. An SDF falloff is a feathered
+  dilation: counters (`e`, `a`, `8`, `@`) don't haze shut, thin stems keep
+  peak opacity, concavities (`V`, `W`, `M`) don't accumulate, and kerned
+  glyphs don't blur as one mask. A Gaussian-shaped falloff over nearest
+  distance does not fix this.
+- Ring (hollow text) emits ring and fill from ONE fragment as a disjoint
+  partition (`rgb = fill*a*f + ring*b*(o-f)`, `alpha = a*f + b*(o-f)`), and
+  the covered glyphs are omitted from the normal draw by pipeline
+  selection, not by paint. Ring-then-fill under source-over gives
+  `o - f(o-f)`, a coverage deficit at inner edges.
+- Ring constraints, each rejected at validation: at most one Ring per area,
+  Ring offset must be `[0, 0]`, and Ring must be the topmost decoration.
+- Draw order is by RUNS (COLR run, mono run, ...), never by category:
+  reordering glyphs is observable through overlap and depth/stencil.
+- Decoration lists are back-to-front like CSS `text-shadow`: the first
+  entry paints on top.
+- Culling uses directional extents per decoration (`left = max(0, r - dx)`
+  and so on), never a scalar margin; candidate-envelope validity and
+  blob-capacity validity are separate checks; fill color affects coverage
+  through stem darkening, so it is not paint-only for caching.
 
 
 ## CPU - Cold path
@@ -103,6 +169,11 @@ dominated by compositor/surface, not text math.
 ## Polish
 
 - [ ] Texture growth stress test with CJK, mixed fonts
+- [ ] **Unverified bold glyph artifacts** - a bottom artifact on bold `&`
+  and a bottom-left one on bold `a` were reported before the CPU line
+  perturbation was removed and the solver reworked, and never followed up.
+  Check whether they still reproduce (a `brokkr visual` scene with bold
+  `&` and `a`).
 
 ### Parked
 

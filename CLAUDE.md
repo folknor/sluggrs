@@ -2,10 +2,10 @@
 
 # Claude-side process
 
-Project knowledge - what sluggrs is, code structure, brokkr, lints, tech
-stack and version pins - lives in `AGENTS.md`: imported above for Claude,
-picked up natively by codex. This file holds what codex sessions never
-touch: git, bash rules, profiling, and Claude-harness specifics.
+Project knowledge - what sluggrs is, code structure, brokkr, profiling,
+lints, tech stack and version pins - lives in `AGENTS.md`: imported above
+for Claude, picked up natively by codex. This file holds what codex
+sessions never touch: git, bash rules, and Claude-harness specifics.
 
 ## More rules
 
@@ -63,51 +63,3 @@ Subagent prompt rules:
 
 Never tell a codex agent to read CLAUDE.md (it is Claude-specific and contradicts their job), and never tell them to read AGENTS.md (codex loads it automatically). Put any rule they need directly in the prompt.
 
-## Profiling
-
-Five functions are instrumented with `#[hotpath::measure]`:
-- `extract_outline()`, `prepare_outline()`, `build_bands()`, `upload_glyph()`, `prepare_with_depth()`
-
-Benches run through `brokkr bench` (Lua script benches, see AGENTS.md). Runs
-go to the per-user bench store / results server, not to git.
-`.brokkr/results.db` holds the history from the retired `brokkr hotpath`
-command; it stays committed but new runs no longer land in it. A run on a
-dirty tree is stored but marked dirty and never compared, so commit before
-benchmarking anything you want to compare.
-
-Each example's `key=value` stderr lines land in the run's `record.kv`
-(the render bench: `distinct_glyphs`, `cold_prepare_us`,
-`warm_prepare_avg_us`, `mixed_prepare_avg_us`, `buffer_bytes`,
-`gpu_text_render_us` and more). `brokkr results UUID` shows them.
-
-### Cross-commit A/B
-
-- `brokkr bench render` builds the example bare (no hotpath
-  instrumentation) and runs it 3 times - these uninstrumented walls are
-  the numbers to compare across commits. `--hotpath` and `--alloc` runs
-  pair only with their own kind.
-- `--commit <sha>` builds and benchmarks an old commit in a brokkr-managed
-  worktree, leaving the working tree alone. Worktrees are persistent (with
-  their own target dir, deliberately not the shared one); remove them with
-  `brokkr clean --worktrees` when done.
-- `brokkr bench --rounds 6 --commit A --commit B render` runs an
-  interleaved A/B (ABBA order); `brokkr results --invocation ID`
-  summarizes it.
-
-### GPU profiling
-
-Both CPU and GPU profiling run headless - no user interaction needed.
-
-- `brokkr bench render` measures CPU-side prepare AND GPU fragment shader
-  time via wgpu-profiler timestamp queries. Renders to an offscreen 1920x1080
-  texture. The `gpu_text_render_us` KV is stored in the run's record.
-  `brokkr bench gpu` is the dedicated fragment-shader timing bench.
-- `brokkr run demo` also emits `gpu_text_render_ms` to stderr on each
-  redraw (5 warmup frames at startup flush the profiler pipeline). A
-  window opens but GPU timing is captured automatically.
-- Requires TIMESTAMP_QUERY + TIMESTAMP_QUERY_INSIDE_PASSES wgpu features
-  (NVIDIA, AMD, Intel desktop all support these). Gracefully disabled if
-  unavailable.
-
-Baseline (RTX 3080, 92 glyphs): CPU prepare 753us, GPU render 11us
-(headless offscreen) / 71us (windowed with compositor).
