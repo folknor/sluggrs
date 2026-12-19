@@ -59,7 +59,7 @@ struct CachedTextArea {
     /// from the normal pipeline - and the ones NOT covered (COLRv0 layers,
     /// COLRv1) must keep their position relative to them.
     decorated: Vec<bool>,
-    atlas_generation: u32,
+    atlas_generation: u64,
     instances: Vec<GlyphInstance>,
     border_instances: Vec<GlyphInstance>,
     distinct_keys: Vec<GlyphKey>,
@@ -566,7 +566,8 @@ pub struct TextRenderer {
     /// Resolution from last frame, for cache invalidation.
     cached_resolution: crate::types::Resolution,
     /// Atlas generation at last prepare() - detects trim(reset) between prepare and render.
-    prepared_atlas_generation: u32,
+    prepared_atlas_generation: u64,
+    prepared_uploaded_bytes: u64,
     /// Atlas identity recorded at construction; instance offsets cannot cross atlas instances.
     atlas_id: u64,
     // Raster fallback: per-frame instances drawn using TextAtlas's shared raster resources
@@ -631,6 +632,7 @@ impl TextRenderer {
                 height: 0,
             },
             prepared_atlas_generation: 0,
+            prepared_uploaded_bytes: 0,
             atlas_id: atlas.id(),
             raster_instances: Vec::new(),
             raster_vertex_buffer,
@@ -849,7 +851,7 @@ impl TextRenderer {
         distinct_misses.sort_unstable();
         distinct_misses.dedup();
         for key in &distinct_misses {
-            atlas.resolve_glyph(font_system, *key)?;
+            atlas.resolve_glyph(font_system, *key);
         }
 
         // Resolve each glyph's largest requirement for this frame before any
@@ -890,7 +892,9 @@ impl TextRenderer {
                 }
                 AreaPlan::Miss(area) => {
                     for wi in &work[area.work_start..area.work_end] {
-                        let entry = atlas.glyph(&wi.key).expect("glyph resolved");
+                        let entry = atlas
+                            .glyph(&wi.key)
+                            .unwrap_or(crate::glyph_cache::NON_VECTOR_GLYPH);
                         if !entry.is_non_vector()
                             && !entry.is_color_vector()
                             && !entry.is_color_v1_vector()
@@ -906,7 +910,7 @@ impl TextRenderer {
             }
         }
         for (key, capacity) in border_requirements {
-            atlas.resolve_border_glyph(key, capacity.ppem, capacity.radius_units)?;
+            atlas.resolve_border_glyph(key, capacity.ppem, capacity.radius_units);
         }
 
         // ===== Pass 3: emit instances per area in input order =====
@@ -946,6 +950,7 @@ impl TextRenderer {
             // Only a ring needs the per-instance coverage flags, to split the
             // area into order-preserving runs.
             let mut decorated_for_runs: Vec<bool> = Vec::new();
+            let radius = widest_spread(decorations);
             match plan {
                 AreaPlan::HitDirect { cache_key, .. } => {
                     let cached = self
@@ -963,15 +968,25 @@ impl TextRenderer {
                     } else {
                         let mut refreshed = Vec::new();
                         for instance in &cached.instances {
-                            if let Some((key, _)) = bordered_key_for(
+                            let descriptor = bordered_key_for(
                                 atlas,
                                 &cached.distinct_keys,
                                 instance.glyph_offset,
-                            ) {
+                            )
+                            .and_then(|(key, units)| {
+                                atlas.border_descriptor(
+                                    &key,
+                                    instance.ppem,
+                                    radius.unwrap_or_default(),
+                                    units,
+                                )
+                            });
+                            if ring.is_some() {
+                                decorated_for_runs.push(descriptor.is_some());
+                            }
+                            if let Some(glyph_offset) = descriptor {
                                 refreshed.push(GlyphInstance {
-                                    glyph_offset: atlas
-                                        .border_descriptor(&key)
-                                        .expect("border capacity resolved in the pre-pass"),
+                                    glyph_offset,
                                     ..*instance
                                 });
                             }
@@ -982,9 +997,6 @@ impl TextRenderer {
                         .extend_from_slice(&cached.border_instances);
                     non_vector_collector.extend_from_slice(&cached.non_vector_glyphs);
                     cached.decorations = decorations.to_vec();
-                    if ring.is_some() {
-                        decorated_for_runs = cached.decorated.clone();
-                    }
                 }
                 AreaPlan::ReCull {
                     cache_key,
@@ -1016,15 +1028,25 @@ impl TextRenderer {
                     let mut border_instances = Vec::new();
                     if !decorations.is_empty() {
                         for instance in &instances {
-                            if let Some((key, _)) = bordered_key_for(
+                            let descriptor = bordered_key_for(
                                 atlas,
                                 &cached.distinct_keys,
                                 instance.glyph_offset,
-                            ) {
+                            )
+                            .and_then(|(key, units)| {
+                                atlas.border_descriptor(
+                                    &key,
+                                    instance.ppem,
+                                    radius.unwrap_or_default(),
+                                    units,
+                                )
+                            });
+                            if ring.is_some() {
+                                decorated_for_runs.push(descriptor.is_some());
+                            }
+                            if let Some(glyph_offset) = descriptor {
                                 border_instances.push(GlyphInstance {
-                                    glyph_offset: atlas
-                                        .border_descriptor(&key)
-                                        .expect("border capacity resolved in the pre-pass"),
+                                    glyph_offset,
                                     ..*instance
                                 });
                             }
@@ -1037,9 +1059,6 @@ impl TextRenderer {
                     cached.decorations = decorations.to_vec();
                     cached.extents = *extents;
                     cached.instances = instances;
-                    if ring.is_some() {
-                        decorated_for_runs = decorated.clone();
-                    }
                     cached.decorated = decorated;
                     cached.border_instances = border_instances;
                     cached.complete = complete;
@@ -1049,6 +1068,7 @@ impl TextRenderer {
                     let mut area_decorated: Vec<bool> = Vec::new();
                     let mut area_non_vector: Vec<NonVectorGlyph> = Vec::new();
                     let mut area_border_instances: Vec<GlyphInstance> = Vec::new();
+                    let mut ring_indices = Vec::new();
                     let mut area_keys: Vec<GlyphKey> = Vec::new();
                     let mut complete = area.all_runs_included;
 
@@ -1062,7 +1082,9 @@ impl TextRenderer {
 
                     for wi in &work[area.work_start..area.work_end] {
                         let glyph = wi.glyph;
-                        let entry = atlas.glyph(&wi.key).expect("miss resolved in pass 2");
+                        let entry = atlas
+                            .glyph(&wi.key)
+                            .unwrap_or(crate::glyph_cache::NON_VECTOR_GLYPH);
                         area_keys.push(wi.key);
 
                         if entry.is_non_vector() {
@@ -1227,16 +1249,30 @@ impl TextRenderer {
                         // that gained a Ring after being cached undecorated
                         // treating its mono glyphs as ordinary fills.
                         area_decorated.push(true);
-                        if !decorations.is_empty() {
+                        if let Some(radius) = radius
+                            && let Some(glyph_offset) = atlas.border_descriptor(
+                                &wi.key,
+                                fill_instance.ppem,
+                                radius,
+                                entry.units_per_em,
+                            )
+                        {
                             area_border_instances.push(GlyphInstance {
-                                glyph_offset: atlas
-                                    .border_descriptor(&wi.key)
-                                    .expect("border capacity resolved in the pre-pass"),
+                                glyph_offset,
                                 ..fill_instance
                             });
+                            if ring.is_some() {
+                                ring_indices.push(area_instances.len() - 1);
+                            }
                         }
                     }
 
+                    if ring.is_some() {
+                        decorated_for_runs.resize(area_instances.len(), false);
+                        for index in ring_indices {
+                            decorated_for_runs[index] = true;
+                        }
+                    }
                     area_keys.sort_unstable();
                     area_keys.dedup();
 
@@ -1257,12 +1293,7 @@ impl TextRenderer {
                             extents: area.extents,
                             atlas_generation: atlas_gen,
                             instances: area_instances,
-                            decorated: {
-                                if ring.is_some() {
-                                    decorated_for_runs = area_decorated.clone();
-                                }
-                                area_decorated
-                            },
+                            decorated: area_decorated,
                             border_instances: area_border_instances,
                             distinct_keys: area_keys,
                             non_vector_glyphs: area_non_vector,
@@ -1407,6 +1438,7 @@ impl TextRenderer {
         });
 
         atlas.flush_uploads(queue);
+        self.prepared_uploaded_bytes = atlas.uploaded_bytes();
 
         // Only now is the atlas storage buffer complete, so only now can a
         // mask pass read glyph data out of it.
@@ -1667,7 +1699,7 @@ impl TextRenderer {
 
         // Detect trim(compaction) between prepare() and render(): the atlas was
         // recreated so our instance buffer references stale glyph offsets.
-        if atlas.generation() != self.prepared_atlas_generation {
+        if !atlas.covers(self.prepared_atlas_generation, self.prepared_uploaded_bytes) {
             return Err(RenderError::RemovedFromAtlas);
         }
 

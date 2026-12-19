@@ -102,7 +102,7 @@ features = ["sluggrs-iced/hotpath-alloc", "sluggrs/hotpath-alloc"]
 [[dependency_rule]]
 name = "core-production-dependencies"
 from = "sluggrs"
-allow = ["bytemuck", "hotpath", "skrifa"]
+allow = ["bytemuck", "hotpath", "rustc-hash", "skrifa"]
 kinds = ["normal", "build"]
 
 # Script benches (brokkr man bench). Every example bench shares one script:

@@ -825,7 +825,15 @@ pub fn radius_bucket(radius_units: f32, units_per_em: f32) -> Option<f32> {
         return None;
     }
     let quantum = (units_per_em / 64.0).max(0.25);
-    Some(next_power_of_two_f32((radius_units / quantum).max(1.0)) * quantum)
+    let mut bucket = next_power_of_two_f32((radius_units / quantum).max(1.0)) * quantum;
+    // log2 can round to an integer just above a bucket boundary.
+    if bucket < radius_units {
+        bucket *= 2.0;
+        if bucket > units_per_em * MAX_GRID_RADIUS_EM {
+            return None;
+        }
+    }
+    Some(bucket)
 }
 
 fn next_power_of_two_f32(value: f32) -> f32 {
@@ -1069,6 +1077,13 @@ fn border_band_offsets_fit(outline: &GlyphOutline, band_count: u32) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn radius_bucket_covers_requests_just_above_a_boundary() {
+        let units = 1000.0;
+        let radius = (62.5_f32).next_up();
+        assert_eq!(super::radius_bucket(radius, units), Some(125.0));
+    }
+
     use super::*;
     fn line(a: [f32; 2], b: [f32; 2]) -> QuadCurve {
         QuadCurve {

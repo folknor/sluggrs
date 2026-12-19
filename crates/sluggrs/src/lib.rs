@@ -1,6 +1,16 @@
 //! Glyph outline extraction, preparation, and the vector shader ABI.
 
+mod atlas;
+mod blob_cache;
+pub mod glyph;
+pub use atlas::{
+    Atlas, ColorEntry, MonoOwner, Resolved, SealedFrame, Supplement, SupplementError,
+    SupplementKind,
+};
+pub use blob_cache::BlobCacheStats;
 pub mod band;
+mod font;
+pub use font::{FontError, FontKey, OutlineKey, VariationError, VariationKey};
 pub mod outline;
 pub mod prep;
 pub mod prepare;

@@ -13,6 +13,7 @@ hotpath-alloc = ["hotpath", "hotpath/hotpath-alloc"]
 bytemuck.workspace = true
 hotpath.workspace = true
 skrifa.workspace = true
+rustc-hash = "2"
 
 [lints]
 workspace = true

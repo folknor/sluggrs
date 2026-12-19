@@ -13,7 +13,6 @@ pub mod viewport;
 // Low-level modules - public for custom renderers (like the demo) but
 // not part of the stable iced integration API. Internal representations
 // may change.
-pub(crate) mod blob_cache;
 pub(crate) mod blur;
 pub mod border;
 pub mod glyph_cache;
@@ -24,10 +23,10 @@ pub use sluggrs::{
 };
 
 // Public API - matches cryoglyph's interface for iced integration
-#[doc(hidden)]
-pub use blob_cache::BlobCacheStats;
 pub use glyph_cache::GlyphKey;
 pub use gpu_cache::Cache;
+#[doc(hidden)]
+pub use sluggrs::BlobCacheStats;
 pub use text_atlas::TextAtlas;
 pub use text_renderer::TextRenderer;
 pub use types::{

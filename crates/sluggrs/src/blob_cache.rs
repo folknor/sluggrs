@@ -1,4 +1,4 @@
-use crate::glyph_cache::GlyphKey;
+use crate::OutlineKey;
 use rustc_hash::FxHashMap;
 
 #[derive(Clone, Debug)]
@@ -6,35 +6,13 @@ pub(crate) struct ResidentBlob {
     pub start_texel: u32,
     pub texel_len: u32,
     pub kind: BlobKind,
-    pub border: Option<ResidentBorderBlob>,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct ResidentBorderBlob {
-    pub start_texel: u32,
-    pub texel_len: u32,
-    /// The blob's two INDEPENDENT capacities: `ppem_ceiling` bounds the
-    /// boundary approximation's error, `grid_radius_units` bounds the
-    /// distance query. Font units, so one capacity serves every ppem the
-    /// glyph is drawn at; a pixel radius would not.
-    pub ppem_ceiling: f32,
-    pub grid_radius_units: f32,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct CachedBlob {
     pub data: Box<[i32]>,
     pub kind: BlobKind,
-    pub border: Option<CachedBorderBlob>,
     pub last_used_epoch: u64,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct CachedBorderBlob {
-    pub relative_offset: u32,
-    pub texel_len: u32,
-    pub ppem_ceiling: f32,
-    pub grid_radius_units: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -72,7 +50,7 @@ pub struct BlobCacheStats {
 }
 
 pub(crate) struct GlyphBlobCache {
-    entries: FxHashMap<GlyphKey, CachedBlob>,
+    entries: FxHashMap<OutlineKey, CachedBlob>,
     bytes: usize,
     budget: usize,
     stats: BlobCacheStats,
@@ -87,14 +65,15 @@ impl GlyphBlobCache {
             stats: BlobCacheStats::default(),
         }
     }
-    pub(crate) fn take(&mut self, key: &GlyphKey) -> Option<CachedBlob> {
+    pub(crate) fn take(&mut self, key: &OutlineKey) -> Option<CachedBlob> {
         let entry = self.entries.remove(key)?;
-        self.bytes -= entry.data.len() * std::mem::size_of::<i32>();
+        self.bytes -= entry.data.len() * std::mem::size_of::<i32>()
+            + crate::atlas::relocation_bytes(&entry.kind);
         self.stats.bytes = self.bytes;
         self.stats.hits += 1;
         Some(entry)
     }
-    pub(crate) fn texel_len(&self, key: &GlyphKey) -> Option<u32> {
+    pub(crate) fn texel_len(&self, key: &OutlineKey) -> Option<u32> {
         self.entries
             .get(key)
             .and_then(|entry| u32::try_from(entry.data.len() / 2).ok())
@@ -109,7 +88,7 @@ impl GlyphBlobCache {
     /// caller guarantees it fits the budget. Counters accumulate.
     pub(crate) fn replace_entries(
         &mut self,
-        entries: Vec<(GlyphKey, CachedBlob)>,
+        entries: Vec<(OutlineKey, CachedBlob)>,
         budget_evictions: u64,
         oversized_drops: u64,
     ) {
@@ -117,7 +96,10 @@ impl GlyphBlobCache {
         self.bytes = self
             .entries
             .values()
-            .map(|entry| entry.data.len() * std::mem::size_of::<i32>())
+            .map(|entry| {
+                entry.data.len() * std::mem::size_of::<i32>()
+                    + crate::atlas::relocation_bytes(&entry.kind)
+            })
             .sum();
         self.stats.bytes = self.bytes;
         self.stats.budget_evictions += budget_evictions;
@@ -126,7 +108,7 @@ impl GlyphBlobCache {
     pub(crate) fn stats(&self) -> BlobCacheStats {
         self.stats
     }
-    pub(crate) fn drain(&mut self) -> Vec<(GlyphKey, CachedBlob)> {
+    pub(crate) fn drain(&mut self) -> Vec<(OutlineKey, CachedBlob)> {
         self.bytes = 0;
         self.stats.bytes = 0;
         self.entries.drain().collect()

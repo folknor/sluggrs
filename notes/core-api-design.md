@@ -43,7 +43,8 @@ GPUI depends on `sluggrs` only and owns every GPU object with its wgpu 31.
   variation settings or send the glyph to raster.
 - iced adapter: registers the resolved face per shaped glyph, keyed
   (fontdb::ID, weight) -> FontKey, fallback faces included, wrapping the
-  cosmic `Font` as the byte owner; weight -> `wght` variation;
+  cosmic `Font` as the byte owner; weight -> `wght` variation when the
+  registered face has that axis, otherwise an empty variation key;
   FAKE_ITALIC -> synthetic_italic. The swash fallback keeps the cosmic
   physical cache key.
 
@@ -67,7 +68,8 @@ GPUI depends on `sluggrs` only and owns every GPU object with its wgpu 31.
 - A prepared draw may bind an allocation only if the atlas id and layout
   revision match AND the allocation's uploaded prefix covers every span the
   draw references (each prepared draw records its max referenced end). A
-  revision match alone does not prove upload completeness. Hosts track, per GPU allocation, the layout revision and
+  revision match alone does not prove upload completeness. A draw may use the
+  full used prefix at prepare as a conservative bound. Hosts track, per GPU allocation, the layout revision and
   uploaded prefix; a fresh allocation or a changed revision uploads from 0.
   A layout revision change (compaction) or a capacity increase beyond the
   allocation requires a fresh allocation; the old one lives until the host
@@ -75,25 +77,37 @@ GPUI depends on `sluggrs` only and owns every GPU object with its wgpu 31.
   append-only past the uploaded prefix, serialized per allocation. The
   binding covers the allocation's usable capacity, not used_bytes.
 - `compact_if_needed()` runs between frames against the just-sealed epoch;
-  bumps layout_revision; never advances the epoch. No combined `trim()`.
+  bumps layout_revision when it compacts; never advances the epoch. It
+  retains the growth-based eligibility rule and also compacts under pressure
+  when reclaimable space covers the smallest append shortfall in the epoch.
+  A changing working set near the limit can trigger compaction on successive
+  trims.
+- Until core-3, iced uploads at a borrowed checkpoint for each renderer, to
+  supply its blur passes. A checkpoint leaves the shared epoch open.
+  Adapter `trim()` seals, compacts if needed and starts the next epoch.
+  Cached group atlases may stay on raster after overflow until iced next
+  trims the group. Prepare cannot compact a shared atlas.
+- Until core-5, a resolved color entry exposes either COLRv0 layer entries
+  or a COLRv1 command span.
 
 ## Supplements (decorations)
 
 - The core stores opaque supplemental blobs attached to a typed mono-owner
   handle, keyed (owner, kind), with declared i32 patch sites holding the
   owner's fill header offset. Patch sites validated at attach, rewritten on
-  install, compaction and restoration.
+  install and compaction.
 - Replacement is transactional with a capacity tag; on failure the old
   supplement stays valid. Superseded spans count as resident until
   compaction.
 - A supplement survives compaction only if it was looked up for emission in
   the sealed frame. Restoring a fill does not restore its supplements.
-  Cold-cache charge = payload + relocation metadata.
+  The fill cold-cache charge includes its payload and relocation metadata.
 - The adapter owns border geometry and capacity policy: a per-frame pre-pass
   aggregates every use's (ppem, radius), compares to the built blob's actual
   guarantees, then emission always looks up the current descriptor. If a Ring
   supplement cannot be admitted the fill is drawn normally and the
-  decoration dropped.
+  decoration dropped. After a failed replacement, emission only selects the
+  old descriptor for uses that fit its recorded capacities.
 - Color glyphs never yield a mono-owner handle and are never decorated.
 - Lookups made during capacity planning do NOT count as emission use; only
   descriptor selection for an instance that is actually emitted marks a
@@ -250,10 +264,6 @@ Worked in order, one implementer each, one green commit each. Remove an
 item's entry here once it lands; delete this document when the last lands
 (its settled contract having moved to `reference/` in core-6).
 
-- **core-2 Core atlas and fonts.** Fonts, OutlineKey/VariationKey, the CPU
-  atlas image, the frame protocol, byte budget and Overflow, supplements,
-  per this document. The adapter maps cosmic glyphs onto the core and its
-  GPU upload follows the allocation rules.
 - **core-3 iced frame sequencing.** Per this document's "iced frame
   sequencing": atlas-wide begin/seal across renderers, cached-stream
   dependency replay, descriptor selection after the pre-pass, blur encoding

@@ -2037,6 +2037,7 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "hotpath",
+ "rustc-hash 2.1.5",
  "skrifa 0.44.0",
 ]
 

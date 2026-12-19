@@ -183,116 +183,32 @@ impl Viewport {
 Cryoglyph: Two bitmap atlas textures (color + mask), etagere packer, LRU
 glyph cache keyed by `cosmic_text::CacheKey` (physical glyph position).
 
-sluggrs: Two data textures (curve Rgba32Float + band Rgba32Uint), a glyph
-outline cache keyed by `GlyphKey` (resolution-independent), and a bind
-group referencing both textures.
+sluggrs stores curve and band data in one read-only GPU storage buffer.
+The iced adapter maps each selected cosmic-text face and glyph onto a
+core font and outline key. The outline key captures variations and synthetic
+italic. Size and position affect instances while sharing the same outline.
 
-The curve texture stores control points. The band texture stores the
-acceleration structure. Both grow as new glyphs are encountered. The band
-texture is always `BAND_TEXTURE_WIDTH` (4096) wide and grows in height.
-
-##### GlyphEntry
-
-The bridge between glyph cache, texture data, and vertex packing.
-Every field here is consumed downstream - this is the central data
-contract.
-
-```rust
-/// Location and metadata for a cached glyph in the GPU textures.
-struct GlyphEntry {
-    /// Texel offset of this glyph's five-texel universal atlas header.
-    glyph_offset: u32,
-
-    /// Glyph bounding box in em-space (from GpuOutline.bounds).
-    /// Used to compute the CPU screen rectangle; em bounds are in the atlas header.
-    bounds: [f32; 4],  // [min_x, min_y, max_x, max_y]
-}
-```
-
-Vertex packing reads from GlyphEntry:
-- `screen_rect` = bounds scaled by font_size/units_per_em, positioned
-  by cosmic_text layout
-- The vertex shader reads bounds, band transform, and band maxima from the
-  universal header, then forwards a payload base of `glyph_offset + 5`.
-
-```rust
-pub struct TextAtlas {
-    cache: Cache,
-    curve_texture: wgpu::Texture,
-    curve_view: wgpu::TextureView,
-    band_texture: wgpu::Texture,
-    band_view: wgpu::TextureView,
-    bind_group: wgpu::BindGroup,
-    format: wgpu::TextureFormat,
-    color_mode: ColorMode,
-
-    // Glyph cache: GlyphKey → location in textures
-    glyph_cache: HashMap<GlyphKey, GlyphEntry>,
-
-    // Write cursors (append-only within a frame)
-    curve_cursor: u32,  // next free texel in curve texture
-    band_cursor: u32,   // next free texel in band texture (linear, pre-wrap)
-}
-```
-
-**Key difference from cryoglyph**: Glyph data is resolution-independent.
-A glyph cached once serves all sizes - only the vertex attributes change.
-This eliminates re-rasterization on scale changes.
-
-##### Texture growth and invalidation
-
-Curve texture: single row, starts at width 1024. When `curve_cursor`
-exceeds width, reallocate at 2x width, re-upload all existing data, and
-rebind. Existing offsets remain valid because data is append-only and
-positions don't change.
-
-Band texture: fixed width `BAND_TEXTURE_WIDTH` (4096), starts at height 1.
-When `band_cursor / BAND_TEXTURE_WIDTH` exceeds current height, reallocate
-at 2x height, re-upload, and rebind. Same invariant: existing offsets
-are stable.
-
-Rebind: after any texture reallocation, recreate the bind group that
-references both texture views. The `TextRenderer` holds a pipeline (which
-references the bind group layout, not the bind group itself), so it
-remains valid. The bind group is set per-draw in `render()`.
+For a mono glyph, `GlyphEntry` carries the texel offset of the five-texel
+header, em-space bounds, and units per em. The CPU places a screen rectangle
+from the glyph bounds and the shaped origin. The vertex shader reads bounds,
+band transform, and band maxima from the header and passes
+`glyph_offset + 5` as the payload base.
 
 ##### trim() semantics
 
-**Design decision**: sluggrs's `trim()` retains cached glyph data.
+The CPU atlas is owned by `sluggrs`. The iced adapter owns its GPU storage
+buffer and bind group. Each prepare uploads the unuploaded image suffix
+before encoding passes that read it. On growth or a layout revision change,
+the adapter creates a new buffer and uploads the prefix from byte zero.
+A prepared renderer can draw only against the same atlas and layout revision
+with its prepared prefix uploaded.
 
-cryoglyph's `trim()` clears the per-frame "glyphs in use" sets but
-retains all atlas contents and the LRU cache. This is important because
-iced calls `trim()` every frame (`text.rs:424`).
-
-sluggrs must NOT clear the glyph cache on trim. Instead:
-
-- Track which glyphs were referenced this frame (glyphs_in_use set)
-- On trim, clear glyphs_in_use but retain glyph_cache and texture data
-- Eviction (if needed) happens only when textures are full: evict
-  least-recently-used glyphs not in the current frame's usage set
-
-This matches cryoglyph's behavior and avoids re-extracting every glyph
-every frame. Since vector glyph data is small (10-60 texels per glyph
-vs thousands of pixels per bitmap), texture pressure is much lower and
-eviction may rarely trigger in practice.
-
-```rust
-impl TextAtlas {
-    pub fn new(device, queue, cache, format) -> Self;
-    pub fn with_color_mode(device, queue, cache, format, color_mode) -> Self;
-    pub fn trim(&mut self);  // clears usage set, retains cache
-
-    /// Upload a glyph's curve + band data. Returns the GlyphEntry.
-    /// Grows textures if needed.
-    fn upload_glyph(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        gpu_outline: &GpuOutline,
-        band_data: &BandData,
-    ) -> GlyphEntry;
-}
-```
+`TextAtlas::trim()` closes the usage epoch and starts the next one. When
+growth or a recoverable append shortfall triggers compaction, the core keeps
+the epoch's active fills and emitted supplements resident. Inactive fills may
+move to a bounded CPU cache. Supplements are rebuilt when needed. Draws
+prepared against the previous layout must be prepared again. A vector glyph
+that cannot fit uses the raster fallback and can be retried in a later epoch.
 
 #### `TextRenderer`
 
