@@ -18,9 +18,7 @@ pub mod border;
 pub mod glyph_cache;
 pub(crate) mod raster_text;
 
-pub use sluggrs::{
-    ASSEMBLED_SIMPLE_SHADER_WGSL, GlyphInstance, SIMPLE_SHADER_WGSL, band, outline, prep, prepare,
-};
+pub use sluggrs::{GlyphInstance, SIMPLE_SHADER_WGSL, band, outline, prep, prepare};
 
 // Public API - matches cryoglyph's interface for iced integration
 pub use glyph_cache::GlyphKey;

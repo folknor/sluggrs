@@ -16,9 +16,6 @@ pub mod prep;
 pub mod prepare;
 
 pub const SIMPLE_SHADER_WGSL: &str = include_str!("simple_shader.wgsl");
-/// Normal shader assembled from its source fragments. Kept separate from the
-/// border module so the normal GPU path remains byte-for-byte stable.
-pub const ASSEMBLED_SIMPLE_SHADER_WGSL: &str = concat!(include_str!("simple_shader.wgsl"));
 // Full shader (with dilation) is not yet synced with simple_shader fixes.
 // Kept internal until it's brought up to parity.
 const _SHADER_WGSL: &str = include_str!("shader.wgsl");
@@ -131,13 +128,5 @@ mod glyph_instance_tests {
         assert_eq!(offset_of!(Params, flags), 16);
         assert_eq!(offset_of!(Params, enhanced_contrast), 20);
         assert_eq!(offset_of!(Params, gamma_ratios), 32);
-    }
-
-    #[test]
-    fn assembled_normal_shader_is_byte_identical() {
-        assert_eq!(
-            super::ASSEMBLED_SIMPLE_SHADER_WGSL,
-            super::SIMPLE_SHADER_WGSL
-        );
     }
 }

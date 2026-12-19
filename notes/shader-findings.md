@@ -1,8 +1,7 @@
 # Shader findings
 
-- The core exports `ASSEMBLED_SIMPLE_SHADER_WGSL` as a one-file `concat!`
-  of the same source as `SIMPLE_SHADER_WGSL`. The iced adapter re-exports
-  the name, but its normal pipeline uses `SIMPLE_SHADER_WGSL` directly.
-  The only in-tree comparison of the assembled source compares the same
-  file with itself. Check downstream use of the alias before removing it
-  and its equality test.
+- The core embeds the dormant dilation shader `crates/sluggrs/src/shader.wgsl`
+  through the private `_SHADER_WGSL` constant. No pipeline uses it, and its
+  source has drifted from the active shader. Decide whether to retire it or
+  bring it to parity with coverage tests. Update the shader descriptions in
+  `docs/slug-glyph-design.md` and `docs/slug-glyph-investigation.md` accordingly.

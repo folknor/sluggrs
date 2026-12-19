@@ -97,6 +97,8 @@ and the script fails the run without it. To add a bench, write the example,
 give it an `[[example]]` entry in `Cargo.toml`, and add a `[bench.NAME]` table
 with `script_file = "bench/example.lua"` and `target` naming the example
 (plus `hotpath_features`/`alloc_features` if it holds a hotpath guard).
+Examples that set `alloc_features` include the feature-gated allocator in
+`examples/support/alloc.rs`.
 
 ### Verifying changes that can alter rendered output
 

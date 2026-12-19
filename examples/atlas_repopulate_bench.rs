@@ -7,6 +7,10 @@ use sluggrs_iced::{
     Cache, ColorMode, Resolution, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport,
 };
 
+#[cfg(feature = "hotpath-alloc")]
+#[path = "support/alloc.rs"]
+mod alloc;
+
 fn main() {
     let _guard = hotpath::HotpathGuardBuilder::new("sluggrs_iced::atlas_repopulate")
         .functions_limit(0)

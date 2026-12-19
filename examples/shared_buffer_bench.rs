@@ -13,11 +13,9 @@ const HEIGHT: u32 = 1080;
 const OCCURRENCES: usize = 32;
 const WARM_FRAMES: u32 = 50;
 
-// hotpath 0.17+: the consumer must declare the counting allocator itself,
-// or --alloc builds silently report 0 bytes (see hotpath.rs).
 #[cfg(feature = "hotpath-alloc")]
-#[global_allocator]
-static ALLOC: hotpath::CountingAllocator = hotpath::CountingAllocator::new();
+#[path = "support/alloc.rs"]
+mod alloc;
 
 fn main() {
     let _guard = hotpath::HotpathGuardBuilder::new("sluggrs_iced::shared_buffer_bench")
