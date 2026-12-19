@@ -61,7 +61,6 @@ struct CachedTextArea {
     decorated: Vec<bool>,
     atlas_generation: u64,
     instances: Vec<GlyphInstance>,
-    border_instances: Vec<GlyphInstance>,
     distinct_keys: Vec<GlyphKey>,
     non_vector_glyphs: Vec<NonVectorGlyph>,
     /// Whether the cached candidates cover the entire area, so a later
@@ -434,15 +433,14 @@ fn bordered_key_for(
 }
 
 /// The two independent capacities one border blob must satisfy across
-/// every use of its glyph in a frame. See the aggregation pre-pass in
-/// `prepare_with_depth`.
+/// every use of its glyph in a frame.
 #[derive(Clone, Copy, Default)]
-struct BorderCapacity {
+pub(crate) struct BorderCapacity {
     /// Largest ppem the glyph is drawn at, bounding boundary accuracy.
-    ppem: f32,
+    pub(crate) ppem: f32,
     /// Largest distance-query radius in FONT UNITS. A pixel radius cannot
     /// be compared across ppems, which is the whole point of this type.
-    radius_units: f32,
+    pub(crate) radius_units: f32,
 }
 
 impl BorderCapacity {
@@ -527,6 +525,23 @@ enum PlacementClass {
     Miss,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct FrameView {
+    resolution: crate::types::Resolution,
+    scroll: [f32; 2],
+    flags: u32,
+}
+
+impl From<&Viewport> for FrameView {
+    fn from(viewport: &Viewport) -> Self {
+        Self {
+            resolution: viewport.resolution(),
+            scroll: viewport.scroll_offset(),
+            flags: viewport.flags(),
+        }
+    }
+}
+
 /// A text renderer that uses the Slug algorithm to render text into an
 /// existing render pass.
 pub struct TextRenderer {
@@ -568,6 +583,14 @@ pub struct TextRenderer {
     /// Atlas generation at last prepare() - detects trim(reset) between prepare and render.
     prepared_atlas_generation: u64,
     prepared_uploaded_bytes: u64,
+    recorded_frame: Option<u64>,
+    pending_emission: bool,
+    frame_view: Option<FrameView>,
+    ordered_areas: Vec<(TextAreaCacheKey, [f32; 4])>,
+    overflowed: Vec<GlyphKey>,
+    pending_blurs: Vec<PendingBlur>,
+    // Raster vertices use UVs normalized for the texture that produced them.
+    raster_bind_group: Option<BindGroup>,
     /// Atlas identity recorded at construction; instance offsets cannot cross atlas instances.
     atlas_id: u64,
     // Raster fallback: per-frame instances drawn using TextAtlas's shared raster resources
@@ -633,6 +656,13 @@ impl TextRenderer {
             },
             prepared_atlas_generation: 0,
             prepared_uploaded_bytes: 0,
+            recorded_frame: None,
+            pending_emission: false,
+            frame_view: None,
+            ordered_areas: Vec::new(),
+            overflowed: Vec::new(),
+            pending_blurs: Vec::new(),
+            raster_bind_group: None,
             atlas_id: atlas.id(),
             raster_instances: Vec::new(),
             raster_vertex_buffer,
@@ -643,30 +673,10 @@ impl TextRenderer {
 
     /// Prepare text areas for rendering, with per-glyph depth mapping.
     ///
-    /// `encoder` and `cache` are unused - they exist for cryoglyph API
-    /// compatibility. sluggrs uses `queue.write_texture` (no encoder needed)
-    /// and extracts outlines via skrifa (no swash rasterization).
-    ///
-    /// Three-pass structure:
-    /// 1. Classify each text area as cache-hit (direct/shifted) or miss;
-    ///    for misses, walk visible runs and collect work items + distinct keys.
-    /// 2. Resolve distinct missing glyph keys (extract+upload). Future-parallel.
-    /// 3. Walk plans in input order; emit instances per area; populate cache.
-    ///
-    /// `encoder` is mutable because a filtered (blurred) decoration encodes
-    /// its own render passes here: the source mask and the two blur passes.
-    /// They cannot go in `render`, which runs inside the caller's already
-    /// open pass, and a shared `&CommandEncoder` cannot begin a pass at all.
-    ///
-    /// # The caller MUST submit this encoder
-    ///
-    /// It carries real work now. Preparing into one encoder and then rendering
-    /// into a second, submitting only the second, silently drops every mask
-    /// and blur pass and leaves blurred shadows empty - the encoder was
-    /// previously unused, so that pattern used to be harmless. Either use one
-    /// encoder for both phases, or submit the prepare encoder first.
+    /// Prepares one stream immediately. Submit the encoder before drawing,
+    /// since it carries any requested blur passes. Use the atlas frame API
+    /// to plan and upload once for all renderers sharing an atlas.
     #[allow(clippy::too_many_arguments)]
-    #[hotpath::measure]
     pub fn prepare_with_depth<'a>(
         &mut self,
         device: &Device,
@@ -677,6 +687,64 @@ impl TextRenderer {
         viewport: &Viewport,
         text_areas: impl IntoIterator<Item = TextArea<'a>>,
         _cache: &mut cosmic_text::SwashCache,
+        metadata_to_depth: impl FnMut(usize) -> f32,
+    ) -> Result<(), PrepareError> {
+        atlas.begin_legacy();
+        self.record(
+            queue,
+            font_system,
+            atlas,
+            viewport,
+            text_areas,
+            metadata_to_depth,
+        )?;
+        let mut requirements = FxHashMap::default();
+        self.border_requirements(atlas, &mut requirements);
+        atlas.plan_borders(requirements);
+        self.emit(device, queue, atlas);
+        atlas.flush_uploads(queue, false);
+        self.finish(device, queue, encoder, atlas);
+        Ok(())
+    }
+
+    /// Record a stream into an explicit atlas frame. Submit it to
+    /// `TextAtlas::finish_frame` before rendering.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_with_depth<'a>(
+        &mut self,
+        queue: &Queue,
+        font_system: &mut cosmic_text::FontSystem,
+        atlas: &mut TextAtlas,
+        viewport: &Viewport,
+        text_areas: impl IntoIterator<Item = TextArea<'a>>,
+        metadata_to_depth: impl FnMut(usize) -> f32,
+    ) -> Result<(), PrepareError> {
+        let frame = atlas.collecting_frame();
+        if self.is_recorded(atlas, frame) {
+            atlas.remove_participant();
+        }
+        self.record(
+            queue,
+            font_system,
+            atlas,
+            viewport,
+            text_areas,
+            metadata_to_depth,
+        )?;
+        atlas.add_participant();
+        self.recorded_frame = Some(frame);
+        Ok(())
+    }
+
+    #[hotpath::measure]
+    #[allow(clippy::too_many_arguments)] // keeps the caller's depth callback local
+    fn record<'a>(
+        &mut self,
+        queue: &Queue,
+        font_system: &mut cosmic_text::FontSystem,
+        atlas: &mut TextAtlas,
+        viewport: &Viewport,
+        text_areas: impl IntoIterator<Item = TextArea<'a>>,
         mut metadata_to_depth: impl FnMut(usize) -> f32,
     ) -> Result<(), PrepareError> {
         assert_eq!(
@@ -685,14 +753,18 @@ impl TextRenderer {
             "TextRenderer must be prepared with the TextAtlas used to construct it"
         );
         let previous_instances = std::mem::take(&mut self.instances);
-        let previous_border_instances = std::mem::take(&mut self.border_instances);
+        self.recorded_frame = None;
+        self.frame_view = None;
+        self.ordered_areas.clear();
+        self.overflowed.clear();
+        self.pending_emission = false;
         self.draws.clear();
         // Every early return below - validation, glyph resolution, border
         // capacity - leaves the instance streams emptied but the vertex
         // buffer holding the previous frame. Zero the counts up front so a
         // caller that logs the error and renders anyway draws nothing rather
         // than last frame's glyphs from a stale buffer.
-        self.glyphs_to_render = 0;
+        let previous_glyph_count = std::mem::replace(&mut self.glyphs_to_render, 0);
         self.raster_glyphs_to_render = 0;
         self.text_area_occurrences.clear();
         let mut non_vector_collector: Vec<NonVectorGlyph> = Vec::new();
@@ -851,106 +923,22 @@ impl TextRenderer {
         distinct_misses.sort_unstable();
         distinct_misses.dedup();
         for key in &distinct_misses {
-            atlas.resolve_glyph(font_system, *key);
-        }
-
-        // Resolve each glyph's largest requirement for this frame before any
-        // descriptor is emitted. This prevents an early instance from naming
-        // a border blob superseded by a later, larger use in the same frame.
-        //
-        // The two capacities are tracked INDEPENDENTLY. Maximizing ppem and
-        // pixel radius separately and then resolving that pair does not
-        // work: the required grid radius in font units is
-        // radius_px * units_per_em / ppem, so pairing the largest ppem with
-        // the largest pixel radius yields the SMALLEST unit radius, and the
-        // same glyph drawn at a smaller size in the same frame is
-        // under-provisioned - which forced a rebuild during emission, the
-        // exact supersession this pre-pass exists to prevent.
-        // One blob per glyph serves EVERY decoration of every area, so the
-        // requirement is the widest spread any of them asks for. Offset is
-        // deliberately absent: it translates the quad, it does not change
-        // which boundary is nearest a fragment in glyph space.
-        let mut border_requirements: FxHashMap<GlyphKey, BorderCapacity> = FxHashMap::default();
-        for plan in &plans {
-            let Some(radius_px) = widest_spread(plan.decorations()) else {
-                continue;
-            };
-            match plan {
-                AreaPlan::HitDirect { cache_key, .. } | AreaPlan::ReCull { cache_key, .. } => {
-                    let cached = &self.text_area_cache[cache_key];
-                    for instance in &cached.instances {
-                        if let Some((key, units_per_em)) =
-                            bordered_key_for(atlas, &cached.distinct_keys, instance.glyph_offset)
-                        {
-                            border_requirements.entry(key).or_default().extend(
-                                instance.ppem,
-                                radius_px,
-                                units_per_em,
-                            );
-                        }
-                    }
-                }
-                AreaPlan::Miss(area) => {
-                    for wi in &work[area.work_start..area.work_end] {
-                        let entry = atlas
-                            .glyph(&wi.key)
-                            .unwrap_or(crate::glyph_cache::NON_VECTOR_GLYPH);
-                        if !entry.is_non_vector()
-                            && !entry.is_color_vector()
-                            && !entry.is_color_v1_vector()
-                        {
-                            border_requirements.entry(wi.key).or_default().extend(
-                                wi.glyph.font_size * area.text_area.scale,
-                                radius_px,
-                                entry.units_per_em,
-                            );
-                        }
-                    }
-                }
+            if atlas.resolve_glyph(font_system, *key) {
+                self.overflowed.push(*key);
             }
         }
-        for (key, capacity) in border_requirements {
-            atlas.resolve_border_glyph(key, capacity.ppem, capacity.radius_units);
-        }
 
-        // ===== Pass 3: emit instances per area in input order =====
-        let bordered_frame = plans.iter().any(|plan| !plan.decorations().is_empty());
-        let mut border_uniforms = Vec::new();
-        let mut pending_blurs: Vec<PendingBlur> = Vec::new();
-        self.blur_jobs.clear();
-        if plans.iter().any(|plan| {
-            plan.decorations()
-                .iter()
-                .any(PhysicalDecoration::is_filtered)
-        }) {
-            if self.blur.is_none() {
-                self.blur = Some(crate::blur::BlurResources::new(device));
-            }
-            let format = atlas.format();
-            let multisample = self.multisample;
-            let depth_stencil = self.depth_stencil.clone();
-            let resources = self.blur.as_mut().expect("just created");
-            self.shadow_pipeline = Some(
-                resources
-                    .shadow_pipeline(device, format, multisample, depth_stencil)
-                    .clone(),
-            );
-        }
+        // Lower borrowed inputs to owned fill streams. Decoration selection
+        // happens after every participating renderer has recorded or replayed.
         for plan in &plans {
-            let normal_start = self.instances.len() as u32;
-            let border_start = self.border_instances.len() as u32;
             let decorations = plan.decorations();
-            // A Ring, if present, is the FIRST entry (validation enforces it),
-            // so it is encoded last among decorations and paints on top of
-            // them - and it also carries the fill for the glyphs it covers.
-            let ring = decorations
-                .first()
-                .filter(|d| d.mode == DecorationMode::Ring)
-                .copied();
-            // Only a ring needs the per-instance coverage flags, to split the
-            // area into order-preserving runs.
-            let mut decorated_for_runs: Vec<bool> = Vec::new();
-            let radius = widest_spread(decorations);
+            let cache_key = match plan {
+                AreaPlan::HitDirect { cache_key, .. } | AreaPlan::ReCull { cache_key, .. } => {
+                    *cache_key
+                }
+                AreaPlan::Miss(area) => area.cache_key,
+            };
+            self.ordered_areas.push((cache_key, plan_bounds(plan)));
             match plan {
                 AreaPlan::HitDirect { cache_key, .. } => {
                     let cached = self
@@ -958,43 +946,6 @@ impl TextRenderer {
                         .get_mut(cache_key)
                         .expect("direct-hit cache entry exists");
                     self.instances.extend_from_slice(&cached.instances);
-                    // Rebuilt when decorated and CLEARED when not. Leaving a
-                    // previous frame's stream behind would keep the frame on
-                    // the ordered-draw path with nothing ordered to draw,
-                    // and the area's text would vanish the frame its
-                    // decorations were removed.
-                    if decorations.is_empty() {
-                        cached.border_instances.clear();
-                    } else {
-                        let mut refreshed = Vec::new();
-                        for instance in &cached.instances {
-                            let descriptor = bordered_key_for(
-                                atlas,
-                                &cached.distinct_keys,
-                                instance.glyph_offset,
-                            )
-                            .and_then(|(key, units)| {
-                                atlas.border_descriptor(
-                                    &key,
-                                    instance.ppem,
-                                    radius.unwrap_or_default(),
-                                    units,
-                                )
-                            });
-                            if ring.is_some() {
-                                decorated_for_runs.push(descriptor.is_some());
-                            }
-                            if let Some(glyph_offset) = descriptor {
-                                refreshed.push(GlyphInstance {
-                                    glyph_offset,
-                                    ..*instance
-                                });
-                            }
-                        }
-                        cached.border_instances = refreshed;
-                    }
-                    self.border_instances
-                        .extend_from_slice(&cached.border_instances);
                     non_vector_collector.extend_from_slice(&cached.non_vector_glyphs);
                     cached.decorations = decorations.to_vec();
                 }
@@ -1025,34 +976,6 @@ impl TextRenderer {
                     );
                     non_vector_collector.extend_from_slice(&cached.non_vector_glyphs);
                     self.instances.extend_from_slice(&instances);
-                    let mut border_instances = Vec::new();
-                    if !decorations.is_empty() {
-                        for instance in &instances {
-                            let descriptor = bordered_key_for(
-                                atlas,
-                                &cached.distinct_keys,
-                                instance.glyph_offset,
-                            )
-                            .and_then(|(key, units)| {
-                                atlas.border_descriptor(
-                                    &key,
-                                    instance.ppem,
-                                    radius.unwrap_or_default(),
-                                    units,
-                                )
-                            });
-                            if ring.is_some() {
-                                decorated_for_runs.push(descriptor.is_some());
-                            }
-                            if let Some(glyph_offset) = descriptor {
-                                border_instances.push(GlyphInstance {
-                                    glyph_offset,
-                                    ..*instance
-                                });
-                            }
-                        }
-                    }
-                    self.border_instances.extend_from_slice(&border_instances);
                     cached.left = *left;
                     cached.top = *top;
                     cached.scroll = *scroll;
@@ -1060,15 +983,12 @@ impl TextRenderer {
                     cached.extents = *extents;
                     cached.instances = instances;
                     cached.decorated = decorated;
-                    cached.border_instances = border_instances;
                     cached.complete = complete;
                 }
                 AreaPlan::Miss(area) => {
                     let mut area_instances: Vec<GlyphInstance> = Vec::new();
                     let mut area_decorated: Vec<bool> = Vec::new();
                     let mut area_non_vector: Vec<NonVectorGlyph> = Vec::new();
-                    let mut area_border_instances: Vec<GlyphInstance> = Vec::new();
-                    let mut ring_indices = Vec::new();
                     let mut area_keys: Vec<GlyphKey> = Vec::new();
                     let mut complete = area.all_runs_included;
 
@@ -1249,36 +1169,12 @@ impl TextRenderer {
                         // that gained a Ring after being cached undecorated
                         // treating its mono glyphs as ordinary fills.
                         area_decorated.push(true);
-                        if let Some(radius) = radius
-                            && let Some(glyph_offset) = atlas.border_descriptor(
-                                &wi.key,
-                                fill_instance.ppem,
-                                radius,
-                                entry.units_per_em,
-                            )
-                        {
-                            area_border_instances.push(GlyphInstance {
-                                glyph_offset,
-                                ..fill_instance
-                            });
-                            if ring.is_some() {
-                                ring_indices.push(area_instances.len() - 1);
-                            }
-                        }
                     }
 
-                    if ring.is_some() {
-                        decorated_for_runs.resize(area_instances.len(), false);
-                        for index in ring_indices {
-                            decorated_for_runs[index] = true;
-                        }
-                    }
                     area_keys.sort_unstable();
                     area_keys.dedup();
 
                     self.instances.extend_from_slice(&area_instances);
-                    self.border_instances
-                        .extend_from_slice(&area_border_instances);
                     non_vector_collector.extend_from_slice(&area_non_vector);
 
                     self.text_area_cache.insert(
@@ -1294,7 +1190,6 @@ impl TextRenderer {
                             atlas_generation: atlas_gen,
                             instances: area_instances,
                             decorated: area_decorated,
-                            border_instances: area_border_instances,
                             distinct_keys: area_keys,
                             non_vector_glyphs: area_non_vector,
                             scroll,
@@ -1303,7 +1198,150 @@ impl TextRenderer {
                     );
                 }
             }
-            let normal_end = self.instances.len() as u32;
+        }
+        let occurrences = &self.text_area_occurrences;
+        self.text_area_cache.retain(|key, _| {
+            occurrences
+                .get(&key.buffer_ptr)
+                .is_some_and(|count| key.occurrence < *count)
+        });
+
+        self.raster_instances =
+            atlas.rasterize_glyphs(queue, font_system, &non_vector_collector, scroll);
+        self.raster_bind_group = if self.raster_instances.is_empty() {
+            None
+        } else {
+            atlas.raster_bind_group().cloned()
+        };
+        self.raster_glyphs_to_render = self.raster_instances.len() as u32;
+        if all_direct_hits
+            && previous_glyph_count as usize == self.instances.len()
+            && instance_stream_unchanged(&self.instances, &previous_instances)
+        {
+            self.glyphs_to_render = previous_glyph_count;
+        }
+        self.prepared_atlas_generation = atlas_gen;
+        self.frame_view = Some(viewport.into());
+        self.pending_emission = true;
+        self.last_prepare_stats = prepare_stats;
+        Ok(())
+    }
+
+    /// Replay the fill dependencies of a retained stream in the open frame.
+    /// Record again if the atlas layout or viewport has changed.
+    pub fn replay(
+        &mut self,
+        atlas: &mut TextAtlas,
+        viewport: &Viewport,
+    ) -> Result<(), RenderError> {
+        let frame = atlas.collecting_frame();
+        if self.atlas_id != atlas.id()
+            || self.prepared_atlas_generation != atlas.generation()
+            || self.frame_view != Some(viewport.into())
+        {
+            return Err(RenderError::RemovedFromAtlas);
+        }
+        if self.recorded_frame == Some(frame) {
+            return Ok(());
+        }
+        if self
+            .raster_bind_group
+            .as_ref()
+            .is_some_and(|binding| atlas.raster_bind_group() != Some(binding))
+        {
+            return Err(RenderError::RemovedFromAtlas);
+        }
+        // Charge failed appends to this epoch even when every stream is
+        // replayed, so pressure-based compaction can recover the space.
+        for key in &self.overflowed {
+            if !atlas.retry_overflow(key) {
+                return Err(RenderError::RemovedFromAtlas);
+            }
+        }
+        if self.text_area_cache.values().any(|area| {
+            area.distinct_keys
+                .iter()
+                .any(|key| !self.overflowed.contains(key) && atlas.glyph_mark_used(key).is_none())
+        }) {
+            return Err(RenderError::RemovedFromAtlas);
+        }
+        atlas.add_participant();
+        self.recorded_frame = Some(frame);
+        self.pending_emission = true;
+        Ok(())
+    }
+
+    pub(crate) fn is_recorded(&self, atlas: &TextAtlas, frame: u64) -> bool {
+        self.atlas_id == atlas.id() && self.recorded_frame == Some(frame) && self.pending_emission
+    }
+
+    pub(crate) fn border_requirements(
+        &self,
+        atlas: &TextAtlas,
+        requirements: &mut FxHashMap<GlyphKey, BorderCapacity>,
+    ) {
+        for (key, _) in &self.ordered_areas {
+            let area = &self.text_area_cache[key];
+            let Some(radius) = widest_spread(&area.decorations) else {
+                continue;
+            };
+            for (instance, mono) in area.instances.iter().zip(&area.decorated) {
+                if *mono
+                    && let Some((key, units)) =
+                        bordered_key_for(atlas, &area.distinct_keys, instance.glyph_offset)
+                {
+                    requirements
+                        .entry(key)
+                        .or_default()
+                        .extend(instance.ppem, radius, units);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn emit(&mut self, device: &Device, queue: &Queue, atlas: &mut TextAtlas) {
+        let FrameView { scroll, .. } = self.frame_view.expect("recorded viewport");
+        let previous_border_instances = std::mem::take(&mut self.border_instances);
+        self.draws.clear();
+        self.pending_blurs.clear();
+        let mut border_uniforms = Vec::new();
+        let bordered_frame = self
+            .text_area_cache
+            .values()
+            .any(|area| !area.decorations.is_empty());
+        let mut normal_end = 0;
+        for (key, area_bounds) in &self.ordered_areas {
+            let area = &self.text_area_cache[key];
+            let decorations = &area.decorations;
+            let ring = decorations
+                .first()
+                .filter(|d| d.mode == DecorationMode::Ring)
+                .copied();
+            let normal_start = normal_end;
+            normal_end += area.instances.len() as u32;
+            let border_start = self.border_instances.len() as u32;
+            let mut decorated_for_runs = Vec::new();
+            if let Some(radius) = widest_spread(decorations) {
+                for (instance, mono) in area.instances.iter().zip(&area.decorated) {
+                    let descriptor = if *mono {
+                        bordered_key_for(atlas, &area.distinct_keys, instance.glyph_offset)
+                            .and_then(|(key, units)| {
+                                atlas.border_descriptor(&key, instance.ppem, radius, units)
+                            })
+                    } else {
+                        None
+                    };
+                    if ring.is_some() {
+                        decorated_for_runs.push(descriptor.is_some());
+                    }
+                    if let Some(glyph_offset) = descriptor {
+                        self.border_instances.push(GlyphInstance {
+                            glyph_offset,
+                            ..*instance
+                        });
+                    }
+                }
+            }
             let border_end = self.border_instances.len() as u32;
             // Every decoration of this area draws the SAME instance range -
             // offset and dilation live in the uniform and are applied in the
@@ -1322,7 +1360,6 @@ impl TextRenderer {
             // vertex shader - so N of them cost N uniform rebinds rather than
             // N copies of the instance stream.
             if border_end > border_start {
-                let area_bounds = plan_bounds(plan);
                 // Index 0 is skipped when it is the ring: that one is emitted
                 // below, interleaved with the COLR runs, so mono and COLR
                 // glyphs keep their relative order at the fill stage.
@@ -1347,7 +1384,7 @@ impl TextRenderer {
                             };
                             let Some(geometry) = crate::blur::BlurGeometry::new(
                                 glyph_bounds,
-                                area_bounds,
+                                *area_bounds,
                                 decoration.offset,
                                 decoration.blur,
                                 support,
@@ -1359,11 +1396,12 @@ impl TextRenderer {
                             // pass, and the mask reads glyph data out of it.
                             self.draws.push(OrderedDraw {
                                 stream: DrawStream::Shadow,
-                                range: pending_blurs.len() as u32..pending_blurs.len() as u32 + 1,
+                                range: self.pending_blurs.len() as u32
+                                    ..self.pending_blurs.len() as u32 + 1,
                                 mode: DrawMode::Underlay,
                                 uniform_offset: 0,
                             });
-                            pending_blurs.push(PendingBlur {
+                            self.pending_blurs.push(PendingBlur {
                                 instances: border_start..border_end,
                                 geometry,
                                 color: decoration.color,
@@ -1430,79 +1468,67 @@ impl TextRenderer {
             }
         }
 
-        let occurrences = &self.text_area_occurrences;
-        self.text_area_cache.retain(|key, _| {
-            occurrences
-                .get(&key.buffer_ptr)
-                .is_some_and(|count| key.occurrence < *count)
-        });
-
-        atlas.flush_uploads(queue);
-        self.prepared_uploaded_bytes = atlas.uploaded_bytes();
-
-        // Only now is the atlas storage buffer complete, so only now can a
-        // mask pass read glyph data out of it.
-        for pending in pending_blurs {
-            let resources = self.blur.as_mut().expect("blur resources created above");
-            let instances = &self.border_instances
-                [pending.instances.start as usize..pending.instances.end as usize];
-            self.blur_jobs.push(encode_blur_job(
-                resources,
-                device,
-                queue,
-                encoder,
-                atlas,
-                instances,
-                pending.geometry,
-                pending.color,
-                resolution,
-                scroll,
-                viewport.flags(),
-                pending.depth,
-            ));
-        }
-
-        let normal_order_unchanged =
-            instance_stream_unchanged(&self.instances, &previous_instances);
-        let border_order_unchanged =
-            instance_stream_unchanged(&self.border_instances, &previous_border_instances);
         self.upload_border_resources(
             device,
             queue,
             atlas,
             &border_uniforms,
-            !(all_direct_hits && border_order_unchanged),
+            !instance_stream_unchanged(&self.border_instances, &previous_border_instances),
         );
-        // Stamped with the generation these entries were VALIDATED against,
-        // sampled before pass 2, not with whatever the atlas reports now. The
-        // two are equal today because only `trim()` bumps the generation and
-        // it is unreachable during prepare, but re-reading it here would mark
-        // entries holding pre-compaction glyph offsets as current and defeat
-        // the RemovedFromAtlas guard the moment that changed.
-        for cached in self.text_area_cache.values_mut() {
-            cached.atlas_generation = atlas_gen;
+    }
+
+    pub(crate) fn finish(
+        &mut self,
+        device: &Device,
+        queue: &Queue,
+        encoder: &mut CommandEncoder,
+        atlas: &TextAtlas,
+    ) {
+        self.prepared_uploaded_bytes = atlas.uploaded_bytes();
+        let FrameView {
+            resolution,
+            scroll,
+            flags,
+        } = self.frame_view.expect("recorded viewport");
+        self.blur_jobs.clear();
+        if !self.pending_blurs.is_empty() {
+            let resources = self
+                .blur
+                .get_or_insert_with(|| crate::blur::BlurResources::new(device));
+            self.shadow_pipeline = Some(
+                resources
+                    .shadow_pipeline(
+                        device,
+                        atlas.format(),
+                        self.multisample,
+                        self.depth_stencil.clone(),
+                    )
+                    .clone(),
+            );
+            for pending in self.pending_blurs.drain(..) {
+                let instances = &self.border_instances
+                    [pending.instances.start as usize..pending.instances.end as usize];
+                self.blur_jobs.push(encode_blur_job(
+                    resources,
+                    device,
+                    queue,
+                    encoder,
+                    atlas,
+                    instances,
+                    pending.geometry,
+                    pending.color,
+                    resolution,
+                    scroll,
+                    flags,
+                    pending.depth,
+                ));
+            }
         }
-
-        self.raster_instances =
-            atlas.rasterize_glyphs(queue, font_system, &non_vector_collector, scroll);
-        self.raster_glyphs_to_render = self.raster_instances.len() as u32;
-
-        // Only direct hits leave the vector vertex buffer unchanged.
-        if all_direct_hits
-            && normal_order_unchanged
-            && self.instances.len() == self.glyphs_to_render as usize
-        {
-            self.upload_raster_vertices(device, queue);
-            self.prepared_atlas_generation = atlas.generation();
-            self.last_prepare_stats = prepare_stats;
-            return Ok(());
+        if self.glyphs_to_render as usize != self.instances.len() {
+            self.upload_vertices(device, queue);
         }
-
-        self.upload_vertices(device, queue);
         self.upload_raster_vertices(device, queue);
-        self.prepared_atlas_generation = atlas.generation();
-        self.last_prepare_stats = prepare_stats;
-        Ok(())
+        self.pending_emission = false;
     }
 
     /// Upload the instance buffer to the GPU.
@@ -1693,7 +1719,7 @@ impl TextRenderer {
         viewport: &Viewport,
         pass: &mut RenderPass<'_>,
     ) -> Result<(), RenderError> {
-        if atlas.id() != self.atlas_id {
+        if atlas.id() != self.atlas_id || self.pending_emission {
             return Err(RenderError::RemovedFromAtlas);
         }
 
@@ -1709,7 +1735,7 @@ impl TextRenderer {
             pass.set_bind_group(1, atlas.bind_group(), &[]);
             pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
             pass.draw(0..4, 0..self.glyphs_to_render);
-        } else if !self.border_instances.is_empty() {
+        } else if !self.border_instances.is_empty() && !self.draws.is_empty() {
             pass.set_bind_group(0, &viewport.bind_group, &[]);
             pass.set_bind_group(1, atlas.bind_group(), &[]);
             for draw in &self.draws {
@@ -1768,9 +1794,12 @@ impl TextRenderer {
         }
 
         // Raster fallback (emoji, bitmap fonts)
-        if self.raster_glyphs_to_render > 0 {
+        if self.raster_glyphs_to_render > 0
+            && let Some(binding) = &self.raster_bind_group
+        {
             atlas.render_raster_pass(
                 viewport,
+                binding,
                 pass,
                 &self.raster_vertex_buffer,
                 self.raster_glyphs_to_render,

@@ -165,8 +165,9 @@ impl<T: Copy> Atlas<T> {
         self.image()
     }
 
-    /// Borrow the append-only prefix while the adapter is still preparing
-    /// other renderers that share this usage epoch.
+    /// Borrow the append-only prefix for immediate adapter prepares, which
+    /// upload individually while sharing a usage epoch through trim.
+    /// Explicit atlas frames upload from `seal` after all streams emit.
     #[doc(hidden)]
     pub fn checkpoint(&self) -> SealedFrame<'_> {
         assert!(self.open, "atlas frame is closed");

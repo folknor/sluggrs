@@ -194,21 +194,39 @@ from the glyph bounds and the shaped origin. The vertex shader reads bounds,
 band transform, and band maxima from the header and passes
 `glyph_offset + 5` as the payload base.
 
-##### trim() semantics
+##### Atlas frame and trim
 
-The CPU atlas is owned by `sluggrs`. The iced adapter owns its GPU storage
-buffer and bind group. Each prepare uploads the unuploaded image suffix
-before encoding passes that read it. On growth or a layout revision change,
-the adapter creates a new buffer and uploads the prefix from byte zero.
-A prepared renderer can draw only against the same atlas and layout revision
-with its prepared prefix uploaded.
+The core owns the CPU atlas. The adapter owns its GPU storage buffer and
+bind group. For the main atlas and each group atlas used in a draw:
 
-`TextAtlas::trim()` closes the usage epoch and starts the next one. When
-growth or a recoverable append shortfall triggers compaction, the core keeps
-the epoch's active fills and emitted supplements resident. Inactive fills may
-move to a bounded CPU cache. Supplements are rebuilt when needed. Draws
-prepared against the previous layout must be prepared again. A vector glyph
-that cannot fit uses the raster fallback and can be retried in a later epoch.
+1. Call `TextAtlas::begin_frame` before recording or replaying any renderer.
+2. Use `TextRenderer::record_with_depth` for fresh streams. Call
+   `TextRenderer::replay` for retained streams that the host still considers
+   valid for the current inputs. Replay re-marks fill dependencies and
+   retries overflowed keys to account for append pressure. If it returns
+   `RemovedFromAtlas`, record the renderer again in the same frame.
+3. After all layers have recorded or replayed, call `TextAtlas::finish_frame`
+   with every participating renderer. It combines border requirements once
+   per glyph, selects current descriptors for all streams, seals and
+   uploads the atlas, then encodes any blur masks. Submit that encoder
+   before drawing or use the same encoder for both.
+4. Draw and call `TextAtlas::trim` between frames. Trim may compact against
+   the sealed usage epoch. Each group present in the draw follows the
+   same sequence, including a group whose streams all replayed.
+
+Upload appends the unuploaded image suffix. On growth or a layout revision
+change, the adapter creates a new buffer and uploads the prefix from byte
+zero. Rendering checks atlas identity, layout revision, upload coverage,
+and completion of any pending record or replay. Layout compaction forces
+fresh recording. Replay also requires a matching viewport and a current
+raster allocation for streams with raster vertices. A recorded raster
+stream keeps its matching binding alive through drawing even if another
+renderer grows the raster atlas in the same frame.
+
+Standalone `prepare` and `prepare_with_depth` still plan and upload a
+single renderer immediately at a checkpoint in the shared legacy epoch.
+`trim` closes that epoch. Finish and trim an explicit frame before using
+standalone prepare on the same atlas.
 
 #### `TextRenderer`
 
@@ -376,32 +394,20 @@ the semantic differences require targeted changes in `text.rs`.
 | **Namespace** | `cryoglyph::*` | `sluggrs::*` | Mechanical rename |
 | **SwashCache** | Rasterizes glyphs | Accepted, unused | No change needed; wasted alloc is negligible |
 | **ColorMode** | Controls sRGB texture format | Accepted, ignored | No change; may need revisiting for color correctness |
-| **trim()** | Clears usage sets, retains atlas | Clears usage sets, retains cache | Compatible - same external behavior |
-| **Atlas invalidation** | group.version increments on trim when atlas is shared | Same mechanism applies | Preserved - uploads check group_version |
-| **PrepareError::AtlasFull** | Bitmap atlas hit max texture size | Curve/band textures hit device limits | Swallowed at `text.rs:358` - same behavior |
+| **trim()** | Clears usage sets, retains atlas | Can compact a sealed usage epoch | Trim each atlas used in the draw |
+| **Atlas invalidation** | Group version tracks some changes | Layout revision tracks compaction | Replay cached uploads and record again when replay fails, including singleton groups |
+| **PrepareError::AtlasFull** | Bitmap atlas hit max texture size | Vector admission overflow uses raster fallback | Preserve handling of prepare errors |
 | **Per-glyph clipping** | Crops glyph quads against TextBounds | Relies on scissor rect | See Clip Bounds section |
-| **prepare_with_depth** | Supports depth metadata per glyph | Same signature, depth passed through | Compatible |
+| **Depth metadata** | Mapped per glyph during prepare | Mapped per glyph during record | Pass the depth callback to `record_with_depth` |
 
-#### Preserved text.rs assumptions
-
-These iced behaviors are maintained by sluggrs:
-
-1. **Group versioning** (`text.rs:163`, `text.rs:247`): Atlas trim
-   increments group version, forcing re-prepare of uploads. sluggrs
-   preserves this because trim changes texture contents (even if it
-   only clears the usage set, regrown textures after eviction would
-   invalidate old offsets).
-
-2. **Scissor rect per batch** (`text.rs:397`): Always set before any
-   render call. sluggrs relies on this for clipping.
-
-3. **AtlasFull swallowed** (`text.rs:358`): The pipeline gracefully
-   degrades by skipping the batch. Same behavior with sluggrs since
-   our textures are harder to fill.
-
-4. **Multiple TextRenderer instances** (`text.rs:301`, `text.rs:332`):
-   State maintains a Vec of renderers, one per prepare layer. Each
-   renderer has its own vertex buffer. Compatible with sluggrs.
+Keep each batch's scissor rect and its renderer order. In iced, collect the
+main atlas renderers across the layer prepare loop and track touched
+uploads per group. A cached upload that reaches a different layer can
+still reuse its record when the host's cache inputs and replay checks
+agree. Finish the main atlas and each touched group after the layer
+prepare loop, before encoding the draw. The cached branch must honor a
+failed replay even when its group version, text version, and transform
+still match.
 
 ## Clip Bounds
 

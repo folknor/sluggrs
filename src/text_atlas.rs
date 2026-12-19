@@ -6,8 +6,8 @@ use sluggrs::{
     Atlas, BlobCacheStats, ColorEntry, FontKey, OutlineKey, Resolved, SupplementKind, VariationKey,
 };
 use wgpu::{
-    BindGroup, Buffer, DepthStencilState, Device, MultisampleState, Queue, RenderPass,
-    RenderPipeline, TextureFormat,
+    BindGroup, Buffer, CommandEncoder, DepthStencilState, Device, MultisampleState, Queue,
+    RenderPass, RenderPipeline, TextureFormat,
 };
 
 use crate::glyph_cache::{
@@ -16,6 +16,7 @@ use crate::glyph_cache::{
 };
 use crate::gpu_cache::Cache;
 use crate::raster_text::{NonVectorGlyph, RasterState, RasterVertex};
+use crate::text_renderer::{BorderCapacity as BorderRequirement, TextRenderer};
 use crate::types::ColorMode;
 use crate::viewport::Viewport;
 
@@ -42,6 +43,14 @@ impl AsRef<[u8]> for CosmicFont {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrameState {
+    Closed,
+    Legacy,
+    Collecting,
+    Sealed,
+}
+
 pub struct TextAtlas {
     cache: Cache,
     device: Device,
@@ -49,6 +58,9 @@ pub struct TextAtlas {
     bind_group: BindGroup,
     format: TextureFormat,
     core: Atlas<BorderCapacity>,
+    frame_state: FrameState,
+    frame: u64,
+    participants: usize,
     initial_buffer_capacity: u32,
     max_buffer_capacity: u32,
     buffer_capacity: u32,
@@ -100,11 +112,10 @@ impl TextAtlas {
         let glyph_buffer = create_glyph_buffer(device, initial_buffer_capacity);
         let bind_group = cache.create_atlas_bind_group(device, &glyph_buffer);
 
-        let mut core = Atlas::with_initial_capacity(
+        let core = Atlas::with_initial_capacity(
             u64::from(max_buffer_capacity) * BYTES_PER_TEXEL,
             u64::from(initial_buffer_capacity) * BYTES_PER_TEXEL,
         );
-        core.begin_frame();
         Self {
             cache: cache.clone(),
             device: device.clone(),
@@ -112,6 +123,9 @@ impl TextAtlas {
             bind_group,
             format,
             core,
+            frame_state: FrameState::Closed,
+            frame: 0,
+            participants: 0,
             initial_buffer_capacity,
             max_buffer_capacity,
             buffer_capacity: initial_buffer_capacity,
@@ -189,7 +203,7 @@ impl TextAtlas {
         &mut self,
         font_system: &mut cosmic_text::FontSystem,
         key: GlyphKey,
-    ) {
+    ) -> bool {
         let outline = if let Some(outline) = self.keys.get(&key) {
             outline.clone()
         } else {
@@ -197,17 +211,23 @@ impl TextAtlas {
             self.keys.insert(key, outline.clone());
             outline
         };
-        if let Some(outline) = outline {
-            self.core.resolve(&outline);
+        outline.is_some_and(|outline| matches!(self.core.resolve(&outline), Resolved::Overflow))
+    }
+
+    pub(crate) fn retry_overflow(&mut self, key: &GlyphKey) -> bool {
+        self.keys
+            .get(key)
+            .and_then(Option::as_ref)
+            .is_some_and(|outline| matches!(self.core.resolve(outline), Resolved::Overflow))
+    }
+
+    pub(crate) fn plan_borders(&mut self, requirements: FxHashMap<GlyphKey, BorderRequirement>) {
+        for (key, capacity) in requirements {
+            self.resolve_border_glyph(key, capacity.ppem, capacity.radius_units);
         }
     }
 
-    pub(crate) fn resolve_border_glyph(
-        &mut self,
-        key: GlyphKey,
-        mut ppem: f32,
-        mut radius_units: f32,
-    ) {
+    fn resolve_border_glyph(&mut self, key: GlyphKey, mut ppem: f32, mut radius_units: f32) {
         let Some(Some(key)) = self.keys.get(&key) else {
             return;
         };
@@ -300,21 +320,111 @@ impl TextAtlas {
         self.core.blob_cache_stats()
     }
 
-    /// Close the shared usage epoch, reclaim space if needed, and open the next epoch.
+    /// Start collecting all streams that will draw from this atlas.
+    /// After finishing and drawing, call `trim` before starting another frame.
+    pub fn begin_frame(&mut self) {
+        assert!(
+            self.frame_state == FrameState::Closed,
+            "trim the previous atlas frame first"
+        );
+        self.core.begin_frame();
+        self.frame = self.frame.checked_add(1).expect("atlas frame");
+        self.frame_state = FrameState::Collecting;
+    }
+
+    pub(crate) fn begin_legacy(&mut self) {
+        if self.frame_state == FrameState::Closed {
+            self.core.begin_frame();
+            self.frame_state = FrameState::Legacy;
+        }
+        assert!(
+            self.frame_state == FrameState::Legacy,
+            "legacy prepare cannot join an explicit atlas frame"
+        );
+    }
+
+    pub(crate) fn collecting_frame(&self) -> u64 {
+        assert!(
+            self.frame_state == FrameState::Collecting,
+            "begin the atlas frame first"
+        );
+        self.frame
+    }
+
+    pub(crate) fn add_participant(&mut self) {
+        self.participants += 1;
+    }
+
+    pub(crate) fn remove_participant(&mut self) {
+        self.participants -= 1;
+    }
+
+    /// Plan decorations across all recorded and replayed streams, upload the
+    /// sealed atlas, and encode their blur passes. Submit the encoder before
+    /// drawing. Supply each participating renderer exactly once.
+    pub fn finish_frame<'r>(
+        &mut self,
+        device: &Device,
+        queue: &Queue,
+        encoder: &mut CommandEncoder,
+        renderers: impl IntoIterator<Item = &'r mut TextRenderer>,
+    ) {
+        let frame = self.collecting_frame();
+        let mut renderers: Vec<_> = renderers.into_iter().collect();
+        assert_eq!(
+            renderers.len(),
+            self.participants,
+            "include every recorded atlas renderer"
+        );
+        assert!(
+            renderers
+                .iter()
+                .all(|renderer| renderer.is_recorded(self, frame)),
+            "every atlas renderer must record or replay before finish"
+        );
+        let mut requirements = FxHashMap::default();
+        for renderer in &renderers {
+            renderer.border_requirements(self, &mut requirements);
+        }
+        self.plan_borders(requirements);
+        for renderer in &mut renderers {
+            renderer.emit(device, queue, self);
+        }
+        self.flush_uploads(queue, true);
+        self.frame_state = FrameState::Sealed;
+        self.participants = 0;
+        for renderer in renderers {
+            renderer.finish(device, queue, encoder, self);
+        }
+    }
+
+    /// Reclaim space if needed after drawing. Legacy callers also close
+    /// their shared usage epoch here.
     pub fn trim(&mut self) {
-        self.core.seal();
+        match self.frame_state {
+            FrameState::Closed => return,
+            FrameState::Collecting => panic!("finish the atlas frame before trimming"),
+            FrameState::Legacy => {
+                self.core.seal();
+            }
+            FrameState::Sealed => {}
+        }
         if self.core.compact_if_needed() {
             self.keys
                 .retain(|_, key| key.as_ref().is_some_and(|key| self.core.get(key).is_some()));
         }
-        self.core.begin_frame();
+        self.frame_state = FrameState::Closed;
         if let Some(raster) = &mut self.raster {
             raster.trim();
         }
     }
 
-    pub(crate) fn flush_uploads(&mut self, queue: &Queue) {
-        let frame = self.core.checkpoint();
+    pub(crate) fn flush_uploads(&mut self, queue: &Queue, seal: bool) {
+        let frame = if seal {
+            self.core.seal()
+        } else {
+            self.core.checkpoint()
+        };
         let required = (frame.used_bytes / BYTES_PER_TEXEL) as u32;
         if frame.layout_revision != self.allocation_revision || required > self.buffer_capacity {
             let base = if frame.layout_revision == self.allocation_revision {
@@ -388,17 +498,22 @@ impl TextAtlas {
         raster.rasterize_glyphs(queue, font_system, &mut self.swash_cache, glyphs, scroll)
     }
 
+    pub(crate) fn raster_bind_group(&self) -> Option<&BindGroup> {
+        self.raster.as_ref().map(RasterState::bind_group)
+    }
+
     /// Set the raster pipeline and atlas bind group, then draw from the
     /// caller's vertex buffer.
     pub(crate) fn render_raster_pass(
         &self,
         viewport: &Viewport,
+        binding: &BindGroup,
         pass: &mut RenderPass<'_>,
         vertex_buffer: &Buffer,
         count: u32,
     ) {
         if let Some(raster) = &self.raster {
-            raster.render_pass(&viewport.bind_group, pass, vertex_buffer, count);
+            raster.render_pass(&viewport.bind_group, binding, pass, vertex_buffer, count);
         }
     }
 

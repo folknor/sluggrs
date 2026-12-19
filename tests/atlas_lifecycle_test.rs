@@ -177,6 +177,111 @@ impl TestHarness {
 
 #[test]
 #[ignore = "Requires GPU or software renderer (wgpu adapter)"]
+fn explicit_frame_plans_shared_borders_and_replays_cached_streams() {
+    use sluggrs_iced::TextDecoration;
+
+    let mut h = TestHarness::with_bundled_fonts(
+        131_072,
+        &[include_bytes!("../examples/fonts/InterVariable.ttf")],
+    );
+    let mut second = TextRenderer::new(
+        &mut h.atlas,
+        &h.device,
+        wgpu::MultisampleState::default(),
+        None,
+    );
+    let mut buffer = Buffer::new(&mut h.font_system, Metrics::new(24.0, 30.0));
+    buffer.set_text("A", &Attrs::new(), Shaping::Advanced, None);
+    buffer.shape_until_scroll(&mut h.font_system, false);
+    let color = cosmic_text::Color::rgb(255, 255, 255);
+    let narrow = [TextDecoration::outline(color, 1.0)];
+    let wide = [TextDecoration::outline(color, 9.0)];
+    let area = |decorations| TextArea {
+        buffer: &buffer,
+        left: 0.0,
+        top: 0.0,
+        scale: 1.0,
+        bounds: TextBounds {
+            left: 0,
+            top: 0,
+            right: 800,
+            bottom: 600,
+        },
+        default_color: color,
+        decorations,
+    };
+
+    let mut encoder = h.device.create_command_encoder(&Default::default());
+    h.atlas.begin_frame();
+    for (renderer, decoration) in [(&mut h.renderer, &narrow[..]), (&mut second, &wide[..])] {
+        renderer
+            .record_with_depth(
+                &h.queue,
+                &mut h.font_system,
+                &mut h.atlas,
+                &h.viewport,
+                [area(decoration)],
+                |_| 0.0,
+            )
+            .expect("record fill");
+    }
+    assert!(!h.renderer.prepared_instances().is_empty());
+    assert_eq!(h.render(&h.atlas), Err(RenderError::RemovedFromAtlas));
+    h.atlas.finish_frame(
+        &h.device,
+        &h.queue,
+        &mut encoder,
+        [&mut h.renderer, &mut second],
+    );
+    assert_eq!(h.render(&h.atlas), Ok(()));
+    let shared_size = h.atlas.buffer_elements_used();
+
+    let mut reference = TextAtlas::new(
+        &h.device,
+        &h.queue,
+        &h.cache,
+        wgpu::TextureFormat::Bgra8UnormSrgb,
+    );
+    let mut reference_renderer = TextRenderer::new(
+        &mut reference,
+        &h.device,
+        wgpu::MultisampleState::default(),
+        None,
+    );
+    reference_renderer
+        .prepare(
+            &h.device,
+            &h.queue,
+            &mut encoder,
+            &mut h.font_system,
+            &mut reference,
+            &h.viewport,
+            [area(&wide)],
+            &mut h.swash_cache,
+        )
+        .expect("prepare widest use alone");
+    assert_eq!(shared_size, reference.buffer_elements_used());
+
+    h.atlas.trim();
+    h.atlas.begin_frame();
+    h.renderer
+        .replay(&mut h.atlas, &h.viewport)
+        .expect("replay narrow stream");
+    second
+        .replay(&mut h.atlas, &h.viewport)
+        .expect("replay wide stream");
+    h.atlas.finish_frame(
+        &h.device,
+        &h.queue,
+        &mut encoder,
+        [&mut h.renderer, &mut second],
+    );
+    assert_eq!(shared_size, h.atlas.buffer_elements_used());
+    assert_eq!(h.render(&h.atlas), Ok(()));
+}
+
+#[test]
+#[ignore = "Requires GPU or software renderer (wgpu adapter)"]
 fn render_rejects_different_atlas_and_accepts_constructor_atlas() {
     let mut h = TestHarness::with_bundled_fonts(
         131_072,

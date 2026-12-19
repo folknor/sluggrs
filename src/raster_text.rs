@@ -370,11 +370,16 @@ impl RasterState {
         instances
     }
 
+    pub fn bind_group(&self) -> &BindGroup {
+        &self.bind_group
+    }
+
     /// Set the raster pipeline and atlas bind group, then draw from the
     /// caller's vertex buffer.
     pub fn render_pass(
         &self,
         viewport_bind_group: &BindGroup,
+        binding: &BindGroup,
         pass: &mut RenderPass<'_>,
         vertex_buffer: &Buffer,
         count: u32,
@@ -384,7 +389,7 @@ impl RasterState {
         }
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, viewport_bind_group, &[]);
-        pass.set_bind_group(1, &self.bind_group, &[]);
+        pass.set_bind_group(1, binding, &[]);
         pass.set_vertex_buffer(0, vertex_buffer.slice(..));
         pass.draw(0..4, 0..count);
     }

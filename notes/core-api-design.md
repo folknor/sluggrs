@@ -82,11 +82,11 @@ GPUI depends on `sluggrs` only and owns every GPU object with its wgpu 31.
   when reclaimable space covers the smallest append shortfall in the epoch.
   A changing working set near the limit can trigger compaction on successive
   trims.
-- Until core-3, iced uploads at a borrowed checkpoint for each renderer, to
-  supply its blur passes. A checkpoint leaves the shared epoch open.
-  Adapter `trim()` seals, compacts if needed and starts the next epoch.
-  Cached group atlases may stay on raster after overflow until iced next
-  trims the group. Prepare cannot compact a shared atlas.
+- iced uses the explicit frame API for the main and group atlases.
+  Standalone immediate prepare keeps a borrowed checkpoint per renderer
+  until trim, so callers sharing the legacy usage epoch retain their
+  existing semantics. Explicit and standalone prepare use the same border
+  planning and emission.
 - Until core-5, a resolved color entry exposes either COLRv0 layer entries
   or a COLRv1 command span.
 
@@ -139,7 +139,9 @@ Per atlas (iced's main atlas and every group atlas alike), per frame:
 5. `seal`, upload per the allocation rules.
 6. Each renderer encodes its pending blur masks (they read the uploaded
    atlas).
-7. Draw. Between frames, `compact_if_needed`.
+7. Draw, then trim the sealed epoch before beginning the next frame. Replay
+   retries any overflowed keys so pressure can trigger compaction even
+   in a frame where the host reused every stream.
 
 ## Glyph kinds and instances
 
@@ -264,10 +266,6 @@ Worked in order, one implementer each, one green commit each. Remove an
 item's entry here once it lands; delete this document when the last lands
 (its settled contract having moved to `reference/` in core-6).
 
-- **core-3 iced frame sequencing.** Per this document's "iced frame
-  sequencing": atlas-wide begin/seal across renderers, cached-stream
-  dependency replay, descriptor selection after the pre-pass, blur encoding
-  after upload.
 - **core-4 Instance and color contract.** 64-byte GlyphInstance with clip,
   the Params flags, COLRv1 foreground and opacity fix, border shader decode
   removal, iced compatibility mapping; visual snapshots re-approved.
@@ -284,7 +282,10 @@ item's entry here once it lands; delete this document when the last lands
   re-approved.
 - **core-6 GPU contract and acceptance.** The contract and ABI written to
   `reference/`, the capability requirement, and the acceptance example
-  below.
+  below. Also a compile-time guarantee that `sluggrs::Atlas` is `Send`:
+  GPUI holds it as `Arc<Mutex<sluggrs::Atlas>>` shared by window and
+  renderer (`/home/folk/Programs/gpui/docs/vector-glyphs.md`), and nothing
+  asserts it today.
 
 ## Acceptance
 
