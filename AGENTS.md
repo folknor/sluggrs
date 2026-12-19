@@ -35,8 +35,7 @@ resolution-independent, no texture atlas needed.
   targets (email-client scale, mixed-locale, GPU timing)
 - `tests/` - Spike tests and unit tests (GPU-only tests are ignored by default)
 - `docs/` - Design docs, investigation log, integration spec
-- `repos/` - gitignored reference checkouts (cosmic-text, cryoglyph, ...).
-  The iced fork does not live here; it depends on sluggrs by git rev.
+- `repos/` - gitignored reference checkouts (cosmic-text, cryoglyph, ...)
 - `research/` (gitignored) - reference repos and docs: Slug reference shaders,
   fontations, cosmic-text, vello, mesa, wgpu-naga, gpuweb spec, Vulkan spec,
   NVIDIA shader guides, JCGT paper, and other Slug implementations.
@@ -45,7 +44,7 @@ resolution-independent, no texture atlas needed.
 
 All builds, tests, and profiling go through `brokkr`, the shared dev tool.
 Never raw `cargo` - no exceptions, including for quick iteration while
-implementing and including the iced checkout. `brokkr check` is the
+implementing. `brokkr check` is the
 default: it covers clippy and the test suite in one command. Whether a
 given session may run brokkr at all is stated per session; when in doubt,
 don't - the orchestrator runs the checks.
@@ -83,7 +82,7 @@ brokkr history                                # browse command history
 
 Benches are Lua script benches (`brokkr man bench`, `brokkr man bench-config`),
 declared as `[bench.NAME]` tables in `brokkr.toml`: `render` (examples/hotpath.rs),
-`email`, `email2`, `shared-buffer`, `atlas-repopulate` and `gpu`. They all
+`email`, `email2`, `shared-buffer`, `atlas-repopulate` and `gpu` (example target `gpu_bench`). They all
 share `bench/example.lua`: it runs the example once as the measured call,
 marked for hotpath capture, and parses its `key=value` stderr lines (via
 `bench/lib/kv.lua`) into `record.kv`. Every example must print `elapsed_ms`,

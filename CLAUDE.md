@@ -5,8 +5,7 @@
 Project knowledge - what sluggrs is, code structure, brokkr, lints, tech
 stack and version pins - lives in `AGENTS.md`: imported above for Claude,
 picked up natively by codex. This file holds what codex sessions never
-touch: git, bash rules, profiling, the iced repo setup, and Claude-harness
-specifics.
+touch: git, bash rules, profiling, and Claude-harness specifics.
 
 ## More rules
 
@@ -112,68 +111,3 @@ Both CPU and GPU profiling run headless - no user interaction needed.
 
 Baseline (RTX 3080, 92 glyphs): CPU prepare 753us, GPU render 11us
 (headless offscreen) / 71us (windowed with compositor).
-
-## iced integration
-
-The iced fork (`folknor/iced`, branch `sluggrs`) has `text.rs` swapped from
-cryoglyph to sluggrs (cryoglyph is removed from the workspace entirely).
-sluggrs does not depend on iced at all - the link runs one way, from the
-fork to sluggrs - so sluggrs does not host the iced checkout and nothing
-here builds against it. Downstream projects (e.g. ratatoskr) point their
-iced dependency at the fork.
-
-Remotes in the iced checkout are named unusually - check before pulling:
-- `origin` = `squidowl/iced` (**upstream**)
-- `fork` = `folknor/iced`, branch `sluggrs` (ours)
-
-So `git pull` there pulls from *upstream*, not the fork.
-
-### The sluggrs dependency
-
-The fork's workspace `Cargo.toml` pins sluggrs by git rev:
-`sluggrs = { git = "https://github.com/folknor/sluggrs.git", rev = "..." }`.
-A sluggrs change reaches iced only after it is pushed and the rev in the
-fork is bumped. To test unpushed sluggrs work, the building workspace can
-override the source locally with
-`[patch."https://github.com/folknor/sluggrs.git"]` pointing at the local
-checkout - `[patch]` only applies in the root workspace, so it goes in the
-downstream app, not in iced.
-
-Whenever sluggrs moves to new wgpu or cosmic-text versions to follow iced,
-push it and bump the rev in the fork.
-
-### Catching up with upstream
-
-The fork is kept at exactly **one commit** ahead of
-`origin/arboard-full-patch` ("Replace cryoglyph with sluggrs..."), which
-makes catch-ups mechanical:
-
-```sh
-git fetch origin
-git rebase --onto origin/arboard-full-patch <our-commit>^ sluggrs
-brokkr check
-git push --force-with-lease fork sluggrs
-```
-
-**Before analyzing, confirm the tracking ref is live.** The clone was once
-single-branch: `remote.origin.fetch` covered only `master`, so
-`git fetch origin arboard-full-patch` updated `FETCH_HEAD` but left
-`origin/arboard-full-patch` frozen for months - which once led a whole
-catch-up astray (a spurious merge of squidowl master plus a redundant
-re-port of the arboard patches, force-pushed away in ad1e240a). The refspec
-should be `+refs/heads/*:refs/remotes/origin/*`, but it has regressed to
-master-only before, so check `git config --get-all remote.origin.fetch` and
-restore it if needed. Then `git ls-remote origin arboard-full-patch` and
-check the SHA matches the local tracking ref after fetching.
-
-Upstream iced pins cosmic-text to a git rev on an experimental fork. sluggrs
-must pin the identical rev (see "Deliberate version pins" in AGENTS.md), so
-check whether a catch-up moved it and bump sluggrs's `Cargo.toml` to match.
-
-Upstream **rebases and rewords** its branch, so our older copies of upstream
-commits will not match by patch-id - `git cherry` reports them as new. Verify
-by commit subject instead, and drop the duplicates. squidowl adapts the
-arboard patches to upstream refactors themselves (e.g. the unified
-`core::text` editing) - their versions are canonical; never keep our own
-port of the same behavior alongside theirs. Never `git pull` (merge) the
-fork after a rebase; reset to `fork/sluggrs` instead.

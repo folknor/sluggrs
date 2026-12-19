@@ -6,8 +6,7 @@
 //! Exercises cold/warm/scroll prepare paths and GPU rendering at realistic
 //! glyph counts (~15k instances, ~300 distinct glyphs).
 //!
-//! Run via brokkr:  brokkr bench [--hotpath | --alloc] email
-//! Run standalone:  cargo run --release --example email-bench --features hotpath
+//! Run with `brokkr bench email`. Add `--hotpath` or `--alloc` before the bench name.
 
 use std::time::Instant;
 

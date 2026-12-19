@@ -5,7 +5,7 @@
 //! independent of CPU-side preparation cost. Renders to an offscreen
 //! texture (no window needed).
 //!
-//! Run: cargo run --release --example gpu-bench
+//! Run with `brokkr bench gpu`.
 
 use cosmic_text::{Attrs, Buffer, FontSystem, Metrics, Shaping};
 use sluggrs::{
@@ -41,7 +41,7 @@ fn main() {
     }
 
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("gpu-bench"),
+        label: Some("gpu_bench"),
         required_features: wgpu::Features::TIMESTAMP_QUERY,
         ..Default::default()
     }))

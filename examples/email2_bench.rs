@@ -9,8 +9,7 @@
 //! This stresses cold-path glyph processing, atlas growth, and GPU rendering
 //! at realistic international workloads.
 //!
-//! Run via brokkr:  brokkr bench [--hotpath | --alloc] email2
-//! Run standalone:  cargo run --release --example email2-bench --features hotpath
+//! Run with `brokkr bench email2`. Add `--hotpath` or `--alloc` before the bench name.
 
 use std::time::Instant;
 

@@ -5,8 +5,7 @@
 //! through the public TextRenderer::prepare API. The hotpath guard captures
 //! per-function timing/allocation data and writes it on exit.
 //!
-//! Run via brokkr:  brokkr bench [--hotpath | --alloc] render
-//! Run standalone:  cargo run --release --example hotpath --features hotpath
+//! Run with `brokkr bench render`. Add `--hotpath` or `--alloc` before the bench name.
 
 use std::time::Instant;
 

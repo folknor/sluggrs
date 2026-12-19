@@ -123,5 +123,5 @@ alloc_features = ["hotpath-alloc"]
 [bench.gpu]
 script_file = "bench/example.lua"
 description = "GPU fragment shader timing, no hotpath instrumentation"
-target = "gpu-bench"
+target = "gpu_bench"
 profile = "release"

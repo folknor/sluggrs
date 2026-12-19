@@ -1,13 +1,12 @@
-#![allow(clippy::unwrap_used)]
 //! Visual snapshot target for brokkr integration.
 //!
 //! Contract (brokkr src/sluggrs/cmd.rs):
 //! - invoked with cwd = project root, release profile, default features
 //! - argv: --id <id> --output <abs> --width <n> --height <n>,
 //!   then --font <abs> repeated, then --optional-font <abs> repeated
-//! - writes a PNG at --output
+//! - writes a PNG at --output and a JSON receipt at <output>.receipt.json
 //! - prints exactly one stdout line starting with `{`:
-//!   {"adapter":"...","backend":"..."}
+//!   with string fields adapter and backend
 //! - exits 0 on success; nonzero records an ERROR row with the first
 //!   stderr line surfaced
 //!
@@ -15,8 +14,10 @@
 //! plus the given files, never from host font discovery, so snapshots are
 //! reproducible across machines.
 
+use std::fmt::Write as _;
 use std::fs;
-use std::io::BufWriter;
+use std::io::{self, BufWriter, Read};
+use std::time::Duration;
 
 use cosmic_text::{Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, Weight};
 use sluggrs::{
@@ -335,38 +336,304 @@ fn scene(id: &str) -> Option<Vec<Block>> {
 
 // -- Main -------------------------------------------------------------------
 
-fn main() {
-    let args = match parse_args() {
-        Ok(args) => args,
-        Err(e) => {
-            eprintln!("argument error: {e}");
-            std::process::exit(1);
-        }
-    };
+// Linux can inspect the pinned inode without opening it for I/O.
+#[cfg(target_os = "linux")]
+fn open_font(path: &str) -> io::Result<fs::File> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
 
-    let Some(blocks) = scene(&args.id) else {
-        eprintln!("unknown snapshot id: {}", args.id);
-        std::process::exit(1);
-    };
+    const O_PATH: i32 = 0o10000000;
+    let inode = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_PATH)
+        .open(path)?;
+    require_regular(&inode.metadata()?)?;
+    fs::File::open(format!("/proc/self/fd/{}", inode.as_raw_fd()))
+}
 
-    // Font system from exactly the argv-provided files.
-    let mut db = cosmic_text::fontdb::Database::new();
-    for path in &args.fonts {
-        let Ok(data) = fs::read(path) else {
-            eprintln!("required font not readable: {path}");
-            std::process::exit(1);
-        };
-        db.load_font_data(data);
+#[cfg(all(unix, not(target_os = "linux")))]
+fn open_font(path: &str) -> io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    // O_NONBLOCK differs between the BSD family and System V.
+    #[cfg(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    const O_NONBLOCK: i32 = 0x4;
+    #[cfg(any(target_os = "illumos", target_os = "solaris"))]
+    const O_NONBLOCK: i32 = 0x80;
+    #[cfg(target_os = "android")]
+    const O_NONBLOCK: i32 = 0x800;
+    #[cfg(not(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "illumos",
+        target_os = "solaris",
+        target_os = "android"
+    )))]
+    return Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "safe font open unavailable",
+    ));
+    #[cfg(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "illumos",
+        target_os = "solaris",
+        target_os = "android"
+    ))]
+    {
+        require_regular(&fs::metadata(path)?)?;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NONBLOCK)
+            .open(path)
     }
-    for path in &args.optional_fonts {
-        match fs::read(path) {
-            Ok(data) => db.load_font_data(data),
-            Err(_) => eprintln!("optional font skipped: {path}"),
+}
+
+#[cfg(not(unix))]
+fn open_font(path: &str) -> io::Result<fs::File> {
+    require_regular(&fs::metadata(path)?)?;
+    fs::File::open(path)
+}
+
+fn require_regular(metadata: &fs::Metadata) -> io::Result<()> {
+    if metadata.is_file() {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ))
+    }
+}
+
+fn read_font(path: &str) -> io::Result<Vec<u8>> {
+    let mut file = open_font(path)?;
+    require_regular(&file.metadata()?)?;
+    let mut data = Vec::new();
+    file.read_to_end(&mut data)?;
+    Ok(data)
+}
+
+fn json_string(value: &str) -> String {
+    let mut encoded = String::from("\"");
+    for ch in value.chars() {
+        match ch {
+            '"' => encoded.push_str("\\\""),
+            '\\' => encoded.push_str("\\\\"),
+            '\0'..='\u{1f}' => {
+                let _ = write!(encoded, "\\u{:04x}", u32::from(ch));
+            }
+            _ => encoded.push(ch),
         }
+    }
+    encoded.push('"');
+    encoded
+}
+
+fn adapter_json(info: &wgpu::AdapterInfo) -> String {
+    let backend = format!("{:?}", info.backend);
+    format!(
+        r#"{{"adapter":{},"backend":{},"vendor":{},"device":{},"driver":{},"driver_info":{}}}"#,
+        json_string(&info.name),
+        json_string(&backend),
+        info.vendor,
+        info.device,
+        json_string(&info.driver),
+        json_string(&info.driver_info),
+    )
+}
+
+fn sha256(data: &[u8]) -> String {
+    const ROUND: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut state = [
+        0x6a09e667_u32,
+        0xbb67ae85,
+        0x3c6ef372,
+        0xa54ff53a,
+        0x510e527f,
+        0x9b05688c,
+        0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    let (blocks, remainder) = data.as_chunks::<64>();
+    // Leave eight bytes at the end for the original message length in bits.
+    let mut padding = [0; 128];
+    padding[..remainder.len()].copy_from_slice(remainder);
+    padding[remainder.len()] = 0x80;
+    let padded_len = if remainder.len() < 56 { 64 } else { 128 };
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    padding[padded_len - 8..padded_len].copy_from_slice(&bit_len.to_be_bytes());
+    let (final_blocks, _) = padding[..padded_len].as_chunks::<64>();
+
+    for block in blocks.iter().chain(final_blocks) {
+        let mut words = [0_u32; 64];
+        let (input_words, _) = block.as_chunks::<4>();
+        for (word, bytes) in words.iter_mut().zip(input_words) {
+            *word = u32::from_be_bytes(*bytes);
+        }
+        for i in 16..64 {
+            let x = words[i - 15];
+            let y = words[i - 2];
+            let sigma0 = x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3);
+            let sigma1 = y.rotate_right(17) ^ y.rotate_right(19) ^ (y >> 10);
+            words[i] = words[i - 16]
+                .wrapping_add(sigma0)
+                .wrapping_add(words[i - 7])
+                .wrapping_add(sigma1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
+        for (constant, word) in ROUND.into_iter().zip(words) {
+            let sum1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let choose = (e & f) ^ (!e & g);
+            let t1 = h
+                .wrapping_add(sum1)
+                .wrapping_add(choose)
+                .wrapping_add(constant)
+                .wrapping_add(word);
+            let sum0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let majority = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = sum0.wrapping_add(majority);
+            [a, b, c, d, e, f, g, h] = [t1.wrapping_add(t2), a, b, c, d.wrapping_add(t1), e, f, g];
+        }
+        for (word, update) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *word = word.wrapping_add(update);
+        }
+    }
+
+    let mut digest = String::with_capacity(64);
+    for word in state {
+        let _ = write!(digest, "{word:08x}");
+    }
+    digest
+}
+
+#[test]
+fn sha256_standard_vectors() {
+    assert_eq!(
+        sha256(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        sha256(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    );
+}
+
+fn write_receipt(
+    args: &Args,
+    adapter: &str,
+    available_adapters: &str,
+    fonts: &[String],
+) -> Result<(), String> {
+    // Version 1 uses SHA-256 digests of the exact
+    // buffers passed to fontdb. A missing buffer has a null digest.
+    let receipt = format!(
+        concat!(
+            r#"{{"version":1,"digest_algorithm":"sha256","id":{},"width":{},"height":{},"#,
+            r#""renderer":{},"available_adapters":[{}],"fonts":[{}]}}"#,
+            "\n"
+        ),
+        json_string(&args.id),
+        args.width,
+        args.height,
+        adapter,
+        available_adapters,
+        fonts.join(","),
+    );
+    let path = format!("{}.receipt.json", args.output);
+    fs::write(&path, receipt).map_err(|e| format!("write receipt {path}: {e}"))
+}
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), String> {
+    let args = parse_args().map_err(|e| format!("argument error: {e}"))?;
+    let blocks = scene(&args.id).ok_or_else(|| format!("unknown snapshot id: {}", args.id))?;
+    if args.width == 0 || args.height == 0 {
+        return Err("snapshot width and height must be nonzero".into());
+    }
+
+    let mut db = cosmic_text::fontdb::Database::new();
+    let mut fonts = Vec::new();
+    let mut required_error = None;
+    for (path, optional) in args
+        .fonts
+        .iter()
+        .map(|path| (path, false))
+        .chain(args.optional_fonts.iter().map(|path| (path, true)))
+    {
+        let (digest, failure) = match read_font(path) {
+            Ok(data) => {
+                let digest = sha256(&data);
+                let source = cosmic_text::fontdb::Source::Binary(std::sync::Arc::new(data));
+                let faces = db.load_font_source(source);
+                let failure = faces.is_empty().then(|| "no usable font faces".to_string());
+                (format!(r#""{digest}""#), failure)
+            }
+            Err(e) => ("null".to_string(), Some(e.to_string())),
+        };
+        let (status, error) = if let Some(e) = failure {
+            let status = if optional {
+                eprintln!("optional font skipped: {path}");
+                "skipped"
+            } else {
+                required_error.get_or_insert_with(|| {
+                    format!("required font could not be loaded: {path}: {e}")
+                });
+                "error"
+            };
+            (status, json_string(&e))
+        } else {
+            ("loaded", "null".to_string())
+        };
+        let path = json_string(path);
+        fonts.push(format!(
+            r#"{{"path":{path},"optional":{optional},"status":"{status}","digest":{digest},"error":{error}}}"#
+        ));
+    }
+    if let Some(error) = required_error {
+        return match write_receipt(&args, "null", "", &fonts) {
+            Ok(()) => Err(error),
+            Err(receipt_error) => Err(format!("{error}; {receipt_error}")),
+        };
     }
     let mut font_system = FontSystem::new_with_locale_and_db("en-US".to_string(), db);
 
-    // Headless device, offscreen sRGB target with readback.
+    // Preserve wgpu's high-performance selection for existing snapshots.
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
@@ -374,14 +641,51 @@ fn main() {
         force_fallback_adapter: false,
         apply_limit_buckets: false,
     }))
-    .expect("No suitable GPU adapter found");
-    let info = adapter.get_info();
+    .map_err(|e| format!("No suitable GPU adapter found: {e}"))?;
+    let renderer_info = adapter_json(&adapter.get_info());
+    let available_adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()))
+        .iter()
+        .map(|adapter| adapter_json(&adapter.get_info()))
+        .collect::<Vec<_>>()
+        .join(",");
 
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("sluggrs snapshot"),
         ..Default::default()
     }))
-    .expect("Failed to create device");
+    .map_err(|e| format!("Failed to create device: {e}"))?;
+
+    let limits = device.limits();
+    if args.width.max(args.height) > limits.max_texture_dimension_2d
+        || i32::try_from(args.width.max(args.height)).is_err()
+    {
+        return Err(format!(
+            "snapshot dimensions {}x{} exceed the supported texture limit {}",
+            args.width, args.height, limits.max_texture_dimension_2d
+        ));
+    }
+    let unpadded_bytes_per_row = args
+        .width
+        .checked_mul(4)
+        .ok_or("snapshot row size overflow")?;
+    let alignment = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let padded_bytes_per_row = unpadded_bytes_per_row
+        .checked_next_multiple_of(alignment)
+        .ok_or("snapshot padded row size overflow")?;
+    let readback_size = u64::from(padded_bytes_per_row)
+        .checked_mul(u64::from(args.height))
+        .ok_or("snapshot readback size overflow")?;
+    if readback_size > limits.max_buffer_size || readback_size > isize::MAX as u64 {
+        return Err(format!(
+            "snapshot readback size {readback_size} exceeds the supported buffer limit {}",
+            limits.max_buffer_size.min(isize::MAX as u64)
+        ));
+    }
+    let rgba_size = usize::try_from(u64::from(unpadded_bytes_per_row) * u64::from(args.height))
+        .map_err(|_| "snapshot RGBA size overflow")?;
+    let mut rgba = Vec::new();
+    rgba.try_reserve_exact(rgba_size)
+        .map_err(|e| format!("allocate snapshot RGBA buffer: {e}"))?;
 
     let format = wgpu::TextureFormat::Bgra8UnormSrgb;
     let target = device.create_texture(&wgpu::TextureDescriptor {
@@ -478,14 +782,12 @@ fn main() {
             areas,
             &mut swash_cache,
         )
-        .expect("prepare failed");
+        .map_err(|e| format!("prepare failed: {e:?}"))?;
 
     // Render and copy out.
-    let unpadded_bytes_per_row = args.width * 4;
-    let padded_bytes_per_row = (unpadded_bytes_per_row + 255) & !255;
     let readback = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("snapshot readback"),
-        size: u64::from(padded_bytes_per_row) * u64::from(args.height),
+        size: readback_size,
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
@@ -509,7 +811,7 @@ fn main() {
         });
         renderer
             .render(&atlas, &viewport, &mut pass)
-            .expect("render failed");
+            .map_err(|e| format!("render failed: {e:?}"))?;
     }
     encoder.copy_texture_to_buffer(
         target.as_image_copy(),
@@ -527,30 +829,33 @@ fn main() {
             depth_or_array_layers: 1,
         },
     );
-    queue.submit(std::iter::once(encoder.finish()));
+    let submission = queue.submit(std::iter::once(encoder.finish()));
 
     let (tx, rx) = std::sync::mpsc::channel();
     readback
         .slice(..)
         .map_async(wgpu::MapMode::Read, move |result| {
-            tx.send(result).unwrap();
+            let _ = tx.send(result);
         });
-    let _ = device.poll(wgpu::PollType::Wait {
-        submission_index: None,
-        timeout: None,
-    });
-    rx.recv().unwrap().expect("readback map failed");
+    const READBACK_TIMEOUT: Duration = Duration::from_secs(30);
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index: Some(submission),
+            timeout: Some(READBACK_TIMEOUT),
+        })
+        .map_err(|e| format!("snapshot readback submission wait failed: {e}"))?;
+    rx.recv_timeout(READBACK_TIMEOUT)
+        .map_err(|e| format!("snapshot readback map callback wait failed: {e}"))?
+        .map_err(|e| format!("snapshot readback mapping failed: {e}"))?;
 
     // BGRA (padded rows) to RGBA. Alpha forced opaque: the comparison is
     // about color, and leftover blend alpha varies across drivers.
     let mapped = readback
         .slice(..)
         .get_mapped_range()
-        .expect("readback buffer is mapped");
-    let mut rgba = Vec::with_capacity((args.width * args.height * 4) as usize);
-    for row in 0..args.height {
-        let start = (row * padded_bytes_per_row) as usize;
-        let row_data = &mapped[start..start + unpadded_bytes_per_row as usize];
+        .map_err(|e| format!("access snapshot readback: {e}"))?;
+    for row in mapped.chunks_exact(padded_bytes_per_row as usize) {
+        let row_data = &row[..unpadded_bytes_per_row as usize];
         let (pixels, _) = row_data.as_chunks::<4>();
         for px in pixels {
             rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
@@ -559,17 +864,20 @@ fn main() {
     drop(mapped);
     readback.unmap();
 
-    let file = fs::File::create(&args.output).expect("cannot create output file");
+    let file = fs::File::create(&args.output).map_err(|e| format!("create snapshot PNG: {e}"))?;
     let mut encoder = png::Encoder::new(BufWriter::new(file), args.width, args.height);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
-    let mut writer = encoder.write_header().expect("png header failed");
-    writer.write_image_data(&rgba).expect("png write failed");
-    writer.finish().expect("png finish failed");
+    let mut writer = encoder
+        .write_header()
+        .map_err(|e| format!("write PNG header: {e}"))?;
+    writer
+        .write_image_data(&rgba)
+        .map_err(|e| format!("write PNG pixels: {e}"))?;
+    writer.finish().map_err(|e| format!("finish PNG: {e}"))?;
 
+    write_receipt(&args, &renderer_info, &available_adapters, &fonts)?;
     // Exactly one stdout line, starting with `{`.
-    println!(
-        "{{\"adapter\":\"{}\",\"backend\":\"{:?}\"}}",
-        info.name, info.backend
-    );
+    println!("{renderer_info}");
+    Ok(())
 }
