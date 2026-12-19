@@ -680,28 +680,28 @@ impl<'a> CommandEncoder<'a> {
         idx
     }
 
-    fn resolve_color(&self, palette_index: u16, alpha: f32) -> [f32; 4] {
+    fn resolve_color(&self, palette_index: u16, alpha: f32) -> [i32; 2] {
         if palette_index == 0xFFFF {
-            // Foreground color - shader will use instance color
-            [1.0, 1.0, 1.0, alpha]
+            // Bit 16 marks foreground in solids and gradient stops. Packed
+            // palette RGB uses only the low 16 bits of each word.
+            [0x10000, pack_color_i32(0.0, 0.0, 0.0, alpha)[1]]
         } else if let Some(colors) = self.palette_colors {
             if let Some(c) = colors.get(palette_index as usize) {
-                [
+                pack_color_i32(
                     c.red as f32 / 255.0,
                     c.green as f32 / 255.0,
                     c.blue as f32 / 255.0,
                     c.alpha as f32 / 255.0 * alpha,
-                ]
+                )
             } else {
-                [0.0, 0.0, 0.0, alpha]
+                pack_color_i32(0.0, 0.0, 0.0, alpha)
             }
         } else {
-            [0.0, 0.0, 0.0, alpha]
+            pack_color_i32(0.0, 0.0, 0.0, alpha)
         }
     }
 
-    fn emit_draw_solid(&mut self, sub_glyph_idx: u32, color: [f32; 4]) {
-        let [rg, ba] = pack_color_i32(color[0], color[1], color[2], color[3]);
+    fn emit_draw_solid(&mut self, sub_glyph_idx: u32, [rg, ba]: [i32; 2]) {
         self.commands
             .push([CMD_DRAW_SOLID, sub_glyph_idx as i32, rg, ba]);
     }
@@ -758,8 +758,7 @@ impl<'a> CommandEncoder<'a> {
                 self.commands.push([p1x_i, p1x_f, p1y_i, p1y_f]);
                 // Color stops
                 for stop in *color_stops {
-                    let c = self.resolve_color(stop.palette_index, stop.alpha);
-                    let [rg, ba] = pack_color_i32(c[0], c[1], c[2], c[3]);
+                    let [rg, ba] = self.resolve_color(stop.palette_index, stop.alpha);
                     let [off_i, off_f] = pack_fixed(stop.offset);
                     self.commands.push([off_i, off_f, rg, ba]);
                 }
@@ -800,8 +799,7 @@ impl<'a> CommandEncoder<'a> {
                 self.commands.push([c1y_i, c1y_f, r1_i, r1_f]);
                 // Color stops
                 for stop in *color_stops {
-                    let c = self.resolve_color(stop.palette_index, stop.alpha);
-                    let [rg, ba] = pack_color_i32(c[0], c[1], c[2], c[3]);
+                    let [rg, ba] = self.resolve_color(stop.palette_index, stop.alpha);
                     let [off_i, off_f] = pack_fixed(stop.offset);
                     self.commands.push([off_i, off_f, rg, ba]);
                 }
@@ -838,8 +836,7 @@ impl<'a> CommandEncoder<'a> {
                 self.commands.push([sa_i, sa_f, ea_i, ea_f]);
                 // Color stops
                 for stop in *color_stops {
-                    let c = self.resolve_color(stop.palette_index, stop.alpha);
-                    let [rg, ba] = pack_color_i32(c[0], c[1], c[2], c[3]);
+                    let [rg, ba] = self.resolve_color(stop.palette_index, stop.alpha);
                     let [off_i, off_f] = pack_fixed(stop.offset);
                     self.commands.push([off_i, off_f, rg, ba]);
                 }
@@ -959,6 +956,13 @@ impl ColorPainter for CommandEncoder<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_palette_white_leaves_foreground_bit_clear() {
+        let [rg, ba] = pack_color_i32(1.0, 1.0, 1.0, 1.0);
+        assert_eq!(rg, 0xffff);
+        assert_eq!(ba, 0xffff);
+    }
 
     #[test]
     fn cu2qu_produces_at_least_one_quad() {

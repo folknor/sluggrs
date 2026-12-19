@@ -6,7 +6,8 @@ struct Params {
     screen_size: vec2<f32>,
     scroll_offset: vec2<f32>,
     flags: u32,       // bit 0: enable MSAA+stem darkening
-    _pad: u32,
+    enhanced_contrast: f32,
+    gamma_ratios: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -51,6 +52,7 @@ struct GlyphInstance {
     @location(1) color: vec4<f32>,
     @location(2) glyph: vec2<u32>, // header offset, command texel count
     @location(3) depth_ppem: vec2<f32>,
+    @location(4) clip: vec4<f32>,
 }
 
 struct VertexOutput {
@@ -60,6 +62,7 @@ struct VertexOutput {
     @location(2) @interpolate(flat) banding: vec4<f32>,
     @location(3) @interpolate(flat) glyph: vec4<i32>,
     @location(4) @interpolate(flat) pixels_per_em: vec2<f32>,
+    @location(5) @interpolate(flat) clip: vec4<f32>,
 }
 
 @vertex
@@ -127,6 +130,7 @@ fn vs_main(instance: GlyphInstance, @builtin(vertex_index) vid: u32) -> VertexOu
     output.color = instance.color;
     output.pixels_per_em = vec2<f32>(instance.depth_ppem.y, instance.depth_ppem.y);
 
+    output.clip = instance.clip;
     return output;
 }
 
@@ -321,15 +325,22 @@ fn read_fixed(integer: i32, fractional: i32) -> f32 {
 }
 
 // Unpack RGBA from two packed i32 values [R_G, B_A].
-fn unpack_color(rg: i32, ba: i32) -> vec4<f32> {
+fn unpack_color(rg: i32, ba: i32, foreground: vec3<f32>) -> vec4<f32> {
     let rgu = u32(rg) & 0xFFFFu;
     let bau = u32(ba) & 0xFFFFu;
-    return vec4<f32>(
+    let color = vec4<f32>(
         f32(rgu >> 8u) / 255.0,
         f32(rgu & 0xFFu) / 255.0,
         f32(bau >> 8u) / 255.0,
         f32(bau & 0xFFu) / 255.0,
     );
+    if (rg & 0x10000) != 0 { return vec4<f32>(foreground, color.a); }
+    if (params.flags & 2u) != 0u {
+        let rgb = color.rgb;
+        let linear = select(rgb / 12.92, pow((rgb + 0.055) / 1.055, vec3<f32>(2.4)), rgb > vec3<f32>(0.04045));
+        return vec4<f32>(linear, color.a);
+    }
+    return color;
 }
 
 // Evaluate coverage for a sub-glyph whose header is at blob_base + sub_offset.
@@ -404,11 +415,11 @@ fn composite_colors(src: vec4<f32>, dst: vec4<f32>, mode: i32) -> vec4<f32> {
 // Interpolate along a color line (gradient color stops).
 // Stops are encoded as raw i32 quads: [offset_int, offset_frac, R_G_packed, B_A_packed]
 // raw_base is the raw i32 offset; each stop occupies 4 raw i32 values.
-fn evaluate_color_line(raw_base: u32, num_stops: i32, t: f32) -> vec4<f32> {
+fn evaluate_color_line(raw_base: u32, num_stops: i32, t: f32, foreground: vec3<f32>) -> vec4<f32> {
     if num_stops <= 0 { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
     if num_stops == 1 {
         let s = read_raw4(raw_base);
-        return unpack_color(s.z, s.w);
+        return unpack_color(s.z, s.w, foreground);
     }
     // Clamp t to [first_stop, last_stop]
     let first = read_raw4(raw_base);
@@ -418,14 +429,14 @@ fn evaluate_color_line(raw_base: u32, num_stops: i32, t: f32) -> vec4<f32> {
     let tc = clamp(t, t_first, t_last);
 
     // Find the two stops surrounding tc
-    var c0 = unpack_color(first.z, first.w);
+    var c0 = unpack_color(first.z, first.w, foreground);
     var c1 = c0;
     var t0 = t_first;
     var t1 = t_first;
     for (var i = 1; i < num_stops && i < 16; i++) {
         let s = read_raw4(raw_base + u32(i) * 4u);
         t1 = read_fixed(s.x, s.y);
-        c1 = unpack_color(s.z, s.w);
+        c1 = unpack_color(s.z, s.w, foreground);
         if t1 >= tc { break; }
         c0 = c1;
         t0 = t1;
@@ -502,6 +513,7 @@ fn render_color(
     pixels_per_em: vec2<f32>,
     blob_base: u32,
     cmd_count: u32,
+    foreground: vec3<f32>,
 ) -> vec4<f32> {
     var stack: array<vec4<f32>, 8>;
     stack[0] = vec4<f32>(0.0);
@@ -523,7 +535,7 @@ fn render_color(
             }
             case 2: { // CMD_DRAW_SOLID
                 let sub_offset = u32(cmd.y); // in packed texel units
-                let draw_color = unpack_color(cmd.z, cmd.w);
+                let draw_color = unpack_color(cmd.z, cmd.w, foreground);
                 let coverage = render_sub_glyph(render_coord, pixels_per_em, blob_base, sub_offset);
                 let premul = vec4<f32>(draw_color.rgb * draw_color.a * coverage, draw_color.a * coverage);
                 stack[sp] = composite_colors(premul, stack[sp], 3);
@@ -575,7 +587,7 @@ fn render_color(
                 }
 
                 // Color stops immediately follow gradient params
-                let grad_color = evaluate_color_line(raw_cursor, num_stops, grad_t);
+                let grad_color = evaluate_color_line(raw_cursor, num_stops, grad_t, foreground);
                 raw_cursor += u32(num_stops) * 4u; // skip past color stops
 
                 let coverage = render_sub_glyph(render_coord, pixels_per_em, blob_base, sub_offset);
@@ -596,26 +608,16 @@ fn render_color(
     return vec4<f32>(0.0);
 }
 
-@fragment
-fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
-    let render_coord = input.texcoord;
-    let band_transform = input.banding;
-    let glyph_data = input.glyph;
+fn outside_clip(position: vec2<f32>, bounds: vec4<f32>) -> bool {
+    return any(position < bounds.xy) || any(position >= bounds.zw);
+}
 
-    // Per-pixel coverage needs the actual em-to-pixel ratio from fwidth
-    let ems_per_pixel = max(fwidth(render_coord), vec2<f32>(1.0 / 65536.0));
+fn mono_coverage(
+    render_coord: vec2<f32>, ems_per_pixel: vec2<f32>, band_transform: vec4<f32>,
+    glyph_data: vec4<i32>, ppem: f32, rgb: vec3<f32>,
+) -> f32 {
     let pixels_per_em = 1.0 / ems_per_pixel;
-    // Stable per-glyph ppem from instance data (for MSAA/darkening thresholds)
-    let ppem = input.pixels_per_em.x;
-
     let glyph_base = u32(glyph_data.x);
-
-    // COLRv1 color glyph: glyph_data.w holds command count (non-zero).
-    if glyph_data.w != 0 {
-        let cmd_count = u32(glyph_data.w);
-        return render_color(render_coord, pixels_per_em, glyph_base, cmd_count);
-    }
-
     var band_max = glyph_data.yz;
     band_max.y &= 0x00FF;
 
@@ -637,21 +639,45 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 
         // Stem darkening: brightness-aware gamma for thin stems at small sizes.
         // No-op above 48ppem (exponent = 1.0), so skip the pow entirely.
-        if ppem < 48.0 {
-            let brightness = dot(input.color.rgb, vec3<f32>(0.299, 0.587, 0.114));
+        if ppem < 48.0 && (params.flags & 4u) == 0u {
+            let brightness = dot(rgb, vec3<f32>(0.299, 0.587, 0.114));
             coverage = darken(coverage, brightness, ppem);
         }
     }
 
-    // In Web color mode (linear-RGB framebuffer), convert sRGB vertex
-    // colors to linear before blending. Accurate mode (sRGB framebuffer)
-    // passes through as-is — the hardware does the conversion.
-    var rgb = input.color.rgb;
-    if (params.flags & 2u) != 0u {
-        rgb = pow(rgb, vec3<f32>(2.2));
+    if (params.flags & 4u) != 0u {
+        let brightness = dot(rgb, vec3<f32>(0.30, 0.59, 0.11));
+        let contrast = params.enhanced_contrast * saturate(4.0 * (0.75 - brightness));
+        let a = coverage * (contrast + 1.0) / (coverage * contrast + 1.0);
+        let g = params.gamma_ratios;
+        coverage = a + a * (1.0 - a) * ((g.x * brightness + g.y) * a + g.z * brightness + g.w);
+    }
+    return coverage;
+}
+
+@fragment
+fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
+    let render_coord = input.texcoord;
+    let band_transform = input.banding;
+    let glyph_data = input.glyph;
+
+    // Per-pixel coverage needs the actual em-to-pixel ratio from fwidth
+    let ems_per_pixel = max(fwidth(render_coord), vec2<f32>(1.0 / 65536.0));
+    let pixels_per_em = 1.0 / ems_per_pixel;
+    // Stable per-glyph ppem from instance data (for MSAA/darkening thresholds)
+    let ppem = input.pixels_per_em.x;
+
+    let glyph_base = u32(glyph_data.x);
+
+    if outside_clip(input.position.xy, input.clip) { discard; }
+
+    // COLRv1 color glyph: glyph_data.w holds command count (non-zero).
+    if glyph_data.w != 0 {
+        let cmd_count = u32(glyph_data.w);
+        return render_color(render_coord, pixels_per_em, glyph_base, cmd_count, input.color.rgb) * input.color.a;
     }
 
-    // Premultiplied alpha output
+    let coverage = mono_coverage(render_coord, ems_per_pixel, band_transform, glyph_data, ppem, input.color.rgb);
     let alpha = input.color.a * coverage;
-    return vec4<f32>(rgb * alpha, alpha);
+    return vec4<f32>(input.color.rgb * alpha, alpha);
 }

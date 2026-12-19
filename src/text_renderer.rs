@@ -82,9 +82,9 @@ struct BorderUniform {
 }
 
 impl BorderUniform {
-    fn of(decoration: &PhysicalDecoration) -> Self {
+    fn of(atlas: &TextAtlas, decoration: &PhysicalDecoration) -> Self {
         Self {
-            color: decoration.color,
+            color: atlas.paint(decoration.color),
             spread: decoration.spread,
             mode: match decoration.mode {
                 DecorationMode::Solid => 0,
@@ -146,6 +146,11 @@ fn encode_blur_job(
     flags: u32,
     depth: f32,
 ) -> crate::blur::BlurJob {
+    debug_assert!(
+        instances
+            .iter()
+            .all(|instance| instance.clip == sluggrs::UNBOUNDED_CLIP)
+    );
     let cache = atlas.cache();
     let (width, height) = geometry.source_size();
 
@@ -180,7 +185,7 @@ fn encode_blur_job(
             scroll[1] - geometry.source[1],
         ],
         flags,
-        _pad: 0,
+        ..crate::gpu_cache::Params::default()
     };
     let params_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("sluggrs shadow mask params"),
@@ -265,7 +270,6 @@ fn encode_blur_job(
         geometry,
         color,
         [resolution.width as f32, resolution.height as f32],
-        flags,
         depth,
     )
 }
@@ -865,7 +869,7 @@ impl TextRenderer {
             let [bounds_min_x, bounds_min_y, bounds_max_x, bounds_max_y] =
                 clipped_bounds(text_area.bounds, resolution);
 
-            let default_color = color_to_f32(text_area.default_color);
+            let default_color = atlas.paint(color_to_f32(text_area.default_color));
             let decorations = text_area.physical_decorations()?;
             let extents = DecorationExtents::of(&decorations, DECORATION_AA);
             let work_start = work.len();
@@ -1011,7 +1015,7 @@ impl TextRenderer {
                             let physical =
                                 glyph.physical((text_area.left, text_area.top), text_area.scale);
                             let color = match glyph.color_opt {
-                                Some(c) => color_to_f32(c),
+                                Some(c) => atlas.paint(color_to_f32(c)),
                                 None => area.default_color,
                             };
                             area_non_vector.push(NonVectorGlyph {
@@ -1053,11 +1057,12 @@ impl TextRenderer {
                                     area_instances.push(GlyphInstance {
                                         screen_rect,
                                         color: match glyph.color_opt {
-                                            Some(c) => color_to_f32(c),
+                                            Some(c) => atlas.paint(color_to_f32(c)),
                                             None => area.default_color,
                                         },
                                         glyph_offset: v1_entry.glyph_offset,
                                         cmd_texel_count: v1_entry.cmd_texel_count,
+                                        clip: sluggrs::UNBOUNDED_CLIP,
                                         depth: metadata_to_depth(glyph.metadata),
                                         ppem: glyph.font_size * text_area.scale,
                                     });
@@ -1075,7 +1080,7 @@ impl TextRenderer {
                         if entry.is_color_vector() {
                             if let Some(color_entry) = atlas.color_glyph(&wi.key) {
                                 let foreground_color = match glyph.color_opt {
-                                    Some(c) => color_to_f32(c),
+                                    Some(c) => atlas.paint(color_to_f32(c)),
                                     None => area.default_color,
                                 };
                                 let scale =
@@ -1111,7 +1116,7 @@ impl TextRenderer {
                                     let color = if layer.use_foreground {
                                         foreground_color
                                     } else {
-                                        layer.color
+                                        atlas.paint(layer.color)
                                     };
 
                                     area_instances.push(GlyphInstance {
@@ -1119,6 +1124,7 @@ impl TextRenderer {
                                         color,
                                         glyph_offset: layer.entry.glyph_offset,
                                         cmd_texel_count: 0,
+                                        clip: sluggrs::UNBOUNDED_CLIP,
                                         depth,
                                         ppem,
                                     });
@@ -1150,7 +1156,7 @@ impl TextRenderer {
                         }
 
                         let color = match glyph.color_opt {
-                            Some(c) => color_to_f32(c),
+                            Some(c) => atlas.paint(color_to_f32(c)),
                             None => area.default_color,
                         };
 
@@ -1159,6 +1165,7 @@ impl TextRenderer {
                             color,
                             glyph_offset: entry.glyph_offset,
                             cmd_texel_count: 0,
+                            clip: sluggrs::UNBOUNDED_CLIP,
                             depth: metadata_to_depth(glyph.metadata),
                             ppem: glyph.font_size * text_area.scale,
                         };
@@ -1404,13 +1411,13 @@ impl TextRenderer {
                             self.pending_blurs.push(PendingBlur {
                                 instances: border_start..border_end,
                                 geometry,
-                                color: decoration.color,
+                                color: atlas.paint(decoration.color),
                                 depth,
                             });
                         }
                     } else {
                         let uniform_offset = border_uniforms.len() as u32;
-                        border_uniforms.push(BorderUniform::of(decoration));
+                        border_uniforms.push(BorderUniform::of(atlas, decoration));
                         self.draws.push(OrderedDraw {
                             stream: DrawStream::Border,
                             range: border_start..border_end,
@@ -1440,7 +1447,7 @@ impl TextRenderer {
                 // normally, and the runs interleave to preserve glyph order.
                 Some(ring) => {
                     let uniform_offset = border_uniforms.len() as u32;
-                    border_uniforms.push(BorderUniform::of(&ring));
+                    border_uniforms.push(BorderUniform::of(atlas, &ring));
                     for (covered, normal_range, ring_range) in decoration_runs(&decorated_for_runs)
                     {
                         if covered {
@@ -1731,12 +1738,12 @@ impl TextRenderer {
 
         if self.border_instances.is_empty() && self.glyphs_to_render > 0 {
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &viewport.bind_group, &[]);
+            pass.set_bind_group(0, viewport.bind_group_for(atlas.color_mode()), &[]);
             pass.set_bind_group(1, atlas.bind_group(), &[]);
             pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
             pass.draw(0..4, 0..self.glyphs_to_render);
         } else if !self.border_instances.is_empty() && !self.draws.is_empty() {
-            pass.set_bind_group(0, &viewport.bind_group, &[]);
+            pass.set_bind_group(0, viewport.bind_group_for(atlas.color_mode()), &[]);
             pass.set_bind_group(1, atlas.bind_group(), &[]);
             for draw in &self.draws {
                 match (draw.stream, draw.mode) {
@@ -1783,7 +1790,7 @@ impl TextRenderer {
                         // The composite borrows group 0 for its own layout;
                         // restore the shared bindings or the next glyph draw
                         // validates against the shadow's bind group.
-                        pass.set_bind_group(0, &viewport.bind_group, &[]);
+                        pass.set_bind_group(0, viewport.bind_group_for(atlas.color_mode()), &[]);
                         pass.set_bind_group(1, atlas.bind_group(), &[]);
                         continue;
                     }
@@ -1982,6 +1989,7 @@ mod tests {
             color: [1.0; 4],
             glyph_offset: 1,
             cmd_texel_count: 0,
+            clip: sluggrs::UNBOUNDED_CLIP,
             depth: 0.0,
             ppem: 12.0,
         };
@@ -2117,6 +2125,7 @@ mod tests {
             color: [0.0; 4],
             glyph_offset: 0,
             cmd_texel_count: 0,
+            clip: sluggrs::UNBOUNDED_CLIP,
             depth: 0.0,
             ppem: 0.0,
         };
@@ -2158,6 +2167,7 @@ mod tests {
             color: [0.0; 4],
             glyph_offset: 0,
             cmd_texel_count: 0,
+            clip: sluggrs::UNBOUNDED_CLIP,
             depth: 0.0,
             ppem: 0.0,
         };
@@ -2213,6 +2223,7 @@ mod tests {
             color: [1.0; 4],
             glyph_offset: 0,
             cmd_texel_count: 0,
+            clip: sluggrs::UNBOUNDED_CLIP,
             depth,
             ppem: 16.0,
         };
@@ -2239,6 +2250,7 @@ mod tests {
             color: [1.0; 4],
             glyph_offset: 0,
             cmd_texel_count: 0,
+            clip: sluggrs::UNBOUNDED_CLIP,
             depth: 0.5,
             ppem: 16.0,
         };

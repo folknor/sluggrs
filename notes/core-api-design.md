@@ -186,7 +186,7 @@ depth f32, ppem f32, clip [f32;4]. ABI test kept.
 
 - Clip: final framebuffer pixels, tested at the fragment center after
   `fwidth`, before the color branch, gating all software taps together.
-  "Unbounded" = [-inf, -inf, inf, inf]. iced instances are unbounded;
+  "Unbounded" = `UNBOUNDED_CLIP` (finite bounds at -1e30 and 1e30). iced instances are unbounded;
   iced's `TextBounds` keeps its cull-only meaning and iced's scissor.
   Border/ring instances carry the same clip as their fill.
 - `glyph_instance(entry, baseline_origin, ppem, color, clip, depth)` builds
@@ -229,7 +229,8 @@ depth f32, ppem f32, clip [f32;4]. ABI test kept.
     decodes - with no shader-side decode added (decoding again would
     double-decode premultiplied data).
   Intended pixel changes vs today, re-approved in the visual snapshots:
-  Web mode uses the exact EOTF instead of pow(2.2) and decodes COLRv1
+  Web mode uses the exact EOTF instead of pow(2.2), feeds decoded RGB to
+  stem darkening, and decodes COLRv1
   palette (today undecoded); color glyphs gain the small-size supersample;
   COLRv1 foreground now uses the instance color (today white); COLRv0
   overlapping layers fade once.
@@ -242,9 +243,12 @@ depth f32, ppem f32, clip [f32;4]. ABI test kept.
 - WGSL source(s) and entry points (`vs_main`, `fs_main`), triangle strip,
   4 vertices per instance, instance step mode.
 - Instance attribute table: offsets and formats.
-- Group 0 binding 0: `Params` uniform {screen_size, scroll_offset, flags},
-  vertex + fragment visibility. flags: bit0 SMALL_SIZE_AA (supersample for
-  mono and color, stem darkening for mono), bit1 DECODE_PALETTE.
+- Group 0 binding 0: the 48-byte `Params` uniform, vertex + fragment
+  visibility. Screen size and scroll offset are at 0 and 8, flags at 16,
+  enhanced contrast at 20, and gamma ratios at 32. Bit 0 controls
+  SMALL_SIZE_AA (color supersampling arrives with COLR unification), bit 1
+  controls DECODE_PALETTE, and bit 2 enables GPUI contrast/gamma and
+  replaces mono stem darkening while leaving supersampling under bit 0.
 - Group 1 binding 0: read-only storage buffer, vertex + fragment.
 - Capability: storage buffers readable in vertex and fragment stages; the
   host checks and otherwise uses raster.
@@ -266,17 +270,6 @@ Worked in order, one implementer each, one green commit each. Remove an
 item's entry here once it lands; delete this document when the last lands
 (its settled contract having moved to `reference/` in core-6).
 
-- **core-4 Instance and color contract.** 64-byte GlyphInstance with clip,
-  the Params flags, COLRv1 foreground and opacity fix, border shader decode
-  removal, iced compatibility mapping; visual snapshots re-approved.
-  Also: an optional coverage contrast/gamma step for GPUI parity. GPUI's
-  grayscale glyph path runs coverage through
-  `apply_contrast_and_gamma_correction` with `GammaParams` (gamma ratios,
-  enhanced contrast that responds to light-on-dark text) in
-  `research/gpui/crates/gpui_renderer_wgpu/src/shaders.wgsl`; without it
-  Slug text looks lighter and thinner than GPUI's raster text. The step acts
-  on coverage inside `fs_main`, so a host cannot apply it from outside. Off
-  by default, so iced's pixels are unchanged.
 - **core-5 COLR unification.** COLRv0 as command blobs, admission and
   semantic validation, cmd_texels ABI, per-layer supersampling; snapshots
   re-approved.

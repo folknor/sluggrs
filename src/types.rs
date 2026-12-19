@@ -393,9 +393,9 @@ impl TextArea<'_> {
 /// The color mode of the text atlas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColorMode {
-    /// Accurate color management (sRGB texture for colored glyphs).
+    /// Pass through vector palette and all tint RGB.
     Accurate,
-    /// Web color management (linear RGB texture with sRGB colors).
+    /// Decode vector palette and all tint RGB with the sRGB EOTF.
     Web,
 }
 

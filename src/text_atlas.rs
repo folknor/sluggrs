@@ -57,6 +57,7 @@ pub struct TextAtlas {
     glyph_buffer: Buffer,
     bind_group: BindGroup,
     format: TextureFormat,
+    color_mode: ColorMode,
     core: Atlas<BorderCapacity>,
     frame_state: FrameState,
     frame: u64,
@@ -82,13 +83,13 @@ impl TextAtlas {
         _queue: &Queue,
         cache: &Cache,
         format: TextureFormat,
-        _color_mode: ColorMode,
+        color_mode: ColorMode,
     ) -> Self {
         Self::with_initial_buffer_capacity(
             device,
             cache,
             format,
-            _color_mode,
+            color_mode,
             INITIAL_BUFFER_CAPACITY,
         )
     }
@@ -102,7 +103,7 @@ impl TextAtlas {
         device: &Device,
         cache: &Cache,
         format: TextureFormat,
-        _color_mode: ColorMode,
+        color_mode: ColorMode,
         initial_buffer_capacity: u32,
     ) -> Self {
         let max_buffer_capacity = max_buffer_capacity(device);
@@ -122,6 +123,7 @@ impl TextAtlas {
             glyph_buffer,
             bind_group,
             format,
+            color_mode,
             core,
             frame_state: FrameState::Closed,
             frame: 0,
@@ -136,6 +138,23 @@ impl TextAtlas {
             raster: None,
             swash_cache: cosmic_text::SwashCache::new(),
         }
+    }
+
+    pub(crate) fn color_mode(&self) -> ColorMode {
+        self.color_mode
+    }
+
+    pub(crate) fn paint(&self, mut color: [f32; 4]) -> [f32; 4] {
+        if self.color_mode == ColorMode::Web {
+            for channel in &mut color[..3] {
+                *channel = if *channel <= 0.04045 {
+                    *channel / 12.92
+                } else {
+                    ((*channel + 0.055) / 1.055).powf(2.4)
+                };
+            }
+        }
+        color
     }
 
     pub fn glyph_count(&self) -> usize {
@@ -513,7 +532,13 @@ impl TextAtlas {
         count: u32,
     ) {
         if let Some(raster) = &self.raster {
-            raster.render_pass(&viewport.bind_group, binding, pass, vertex_buffer, count);
+            raster.render_pass(
+                viewport.bind_group_for(self.color_mode),
+                binding,
+                pass,
+                vertex_buffer,
+                count,
+            );
         }
     }
 

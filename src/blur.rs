@@ -62,8 +62,8 @@ struct ShadowUniform {
     rect: [f32; 4],
     uv_rect: [f32; 4],
     screen_size: [f32; 2],
-    flags: u32,
     depth: f32,
+    _pad: u32,
 }
 
 /// Pipelines, layouts and the sampler shared by every blur job.
@@ -503,7 +503,6 @@ pub(crate) fn finish_job(
     geometry: BlurGeometry,
     color: [f32; 4],
     screen_size: [f32; 2],
-    flags: u32,
     depth: f32,
 ) -> BlurJob {
     let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -513,8 +512,8 @@ pub(crate) fn finish_job(
             rect: geometry.dest,
             uv_rect: geometry.uv_rect(),
             screen_size,
-            flags,
             depth,
+            _pad: 0,
         }),
         usage: BufferUsages::UNIFORM,
     });

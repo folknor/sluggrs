@@ -21,26 +21,7 @@ const RUNES: &[u8] = include_bytes!("fonts/EBH Runes.otf");
 const TWEMOJI_COLR: &[u8] = include_bytes!("fonts/TwemojiCOLRv0.ttf");
 const NOTO_COLRV1: &[u8] = include_bytes!("fonts/NotoColorEmoji-Regular.ttf");
 
-/// Per-instance vertex data for a glyph (matches GlyphInstance in shader).
-#[repr(C)]
-#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
-struct GlyphInstance {
-    screen_rect: [f32; 4],
-    color: [f32; 4],
-    glyph_offset: u32,
-    cmd_texel_count: u32,
-    depth: f32,
-    ppem: f32,
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
-struct Params {
-    screen_size: [f32; 2],
-    scroll_offset: [f32; 2],
-    flags: u32, // bit 0: enable MSAA+stem darkening
-    _pad: u32,
-}
+use sluggrs::{GlyphInstance, Params, UNBOUNDED_CLIP};
 
 /// Prepared glyph data ready for GPU upload.
 enum PreparedGlyph {
@@ -229,6 +210,7 @@ fn prepare_text(
                 color: inst_color,
                 glyph_offset: *buffer_offset,
                 cmd_texel_count: 0,
+                clip: UNBOUNDED_CLIP,
                 depth: 0.0,
                 ppem: font_size,
             });
@@ -381,6 +363,7 @@ fn prepare_text(
                 color,
                 glyph_offset: buffer_offset,
                 cmd_texel_count: cmd_texels,
+                clip: UNBOUNDED_CLIP,
                 depth: 0.0,
                 ppem: font_size,
             });
@@ -437,7 +420,7 @@ impl RenderState {
             ],
             scroll_offset: self.scroll,
             flags: if enhance { 1 } else { 0 },
-            _pad: 0,
+            ..Params::default()
         };
         self.queue
             .write_buffer(&self.params_buffer, 0, bytemuck::bytes_of(&params));
@@ -1136,7 +1119,7 @@ async fn init_render_state(window: Arc<Window>) -> RenderState {
         screen_size: [config.width as f32, config.height as f32],
         scroll_offset: [0.0, 0.0],
         flags: 1, // MSAA+stem darkening on by default
-        _pad: 0,
+        ..Params::default()
     };
     let params_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("params buffer"),
@@ -1169,6 +1152,7 @@ async fn init_render_state(window: Arc<Window>) -> RenderState {
             color: [0.0; 4],
             glyph_offset: 0,
             cmd_texel_count: 0,
+            clip: UNBOUNDED_CLIP,
             depth: 0.0,
             ppem: 0.0,
         }]
@@ -1218,6 +1202,11 @@ async fn init_render_state(window: Arc<Window>) -> RenderState {
                         format: wgpu::VertexFormat::Float32x2,
                         offset: 40,
                         shader_location: 3,
+                    },
+                    wgpu::VertexAttribute {
+                        format: wgpu::VertexFormat::Float32x4,
+                        offset: 48,
+                        shader_location: 4,
                     },
                 ],
             })],

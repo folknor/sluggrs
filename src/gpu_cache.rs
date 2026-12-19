@@ -100,6 +100,11 @@ impl Cache {
                     offset: 40,
                     shader_location: 3,
                 },
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x4,
+                    offset: 48,
+                    shader_location: 4,
+                },
             ],
         };
 
@@ -438,12 +443,4 @@ impl Cache {
     }
 }
 
-/// Uniform params matching the shader's Params struct.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
-pub(crate) struct Params {
-    pub screen_size: [f32; 2],
-    pub scroll_offset: [f32; 2],
-    pub flags: u32, // bit 0: enable MSAA+stem darkening
-    pub _pad: u32,
-}
+pub(crate) use sluggrs::Params;

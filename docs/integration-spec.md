@@ -131,7 +131,7 @@ These types are simple and can match cryoglyph exactly:
 | `TextArea<'a>` | `{ buffer, left, top, scale, bounds, default_color }` | Identical, references `cosmic_text::Buffer` |
 | `PrepareError` | `enum { AtlasFull }` | Keep variant, even though our "atlas" is different |
 | `RenderError` | `enum { RemovedFromAtlas, ScreenResolutionChanged }` | Keep variants for API compat |
-| `ColorMode` | `enum { Accurate, Web }` | Stub - Slug doesn't distinguish gamma modes yet |
+| `ColorMode` | `enum { Accurate, Web }` | Selects the atlas's paint conversion policy |
 
 ### Types (different internals, same interface)
 
@@ -233,8 +233,8 @@ standalone prepare on the same atlas.
 Cryoglyph: Collects `GlyphToRender` instances (pos, atlas UV, color, depth),
 uploads vertex buffer, draws instanced triangle strips.
 
-sluggrs: Collects 48-byte `GlyphInstance` instances (screen_rect, color,
-glyph_offset, cmd_texel_count, depth, ppem), uploads vertex buffer, draws instanced
+sluggrs: Collects 64-byte `GlyphInstance` instances (screen_rect, color,
+glyph_offset, cmd_texel_count, depth, ppem, clip), uploads vertex buffer, draws instanced
 triangle strips. The vertex format is different but the flow is the same.
 
 ```rust
@@ -393,7 +393,7 @@ the semantic differences require targeted changes in `text.rs`.
 |----------|-----------|---------|----------------|
 | **Namespace** | `cryoglyph::*` | `sluggrs::*` | Mechanical rename |
 | **SwashCache** | Rasterizes glyphs | Accepted, unused | No change needed; wasted alloc is negligible |
-| **ColorMode** | Controls sRGB texture format | Accepted, ignored | No change; may need revisiting for color correctness |
+| **ColorMode** | Selects color conversion | Selects atlas paint conversion | See color policy below |
 | **trim()** | Clears usage sets, retains atlas | Can compact a sealed usage epoch | Trim each atlas used in the draw |
 | **Atlas invalidation** | Group version tracks some changes | Layout revision tracks compaction | Replay cached uploads and record again when replay fails, including singleton groups |
 | **PrepareError::AtlasFull** | Bitmap atlas hit max texture size | Vector admission overflow uses raster fallback | Preserve handling of prepare errors |
@@ -475,3 +475,23 @@ This must be complete before the iced dependency swap ships.
 
 Handle edge cases (empty buffers, zero-size glyphs, missing outlines).
 Texture growth. Eviction under pressure. Performance tuning.
+
+
+### Atlas color policy
+
+The iced adapter takes its color mode from the atlas constructor. Accurate
+passes tint and vector palette RGB through. Web uses the exact sRGB EOTF
+for tint and vector palette RGB. This is the adapter's compatibility
+policy and differs from cryoglyph's mode mapping. Vector stem darkening
+uses the resulting RGB, which changes coverage for some colored Web text.
+
+Bitmap uploads preserve their premultiplied representation in an
+Rgba8UnormSrgb texture, so sampling decodes bitmap RGB in both modes.
+The raster mask path uses the adapter's converted tint.
+
+The vector instance clip uses final framebuffer pixels. The adapter uses
+unbounded clips and keeps its existing TextBounds culling and host scissor.
+The blur mask pass works in mask-local coordinates with unbounded clips.
+COLRv1 uses the supplied foreground for foreground paints and multiplies
+instance opacity over the completed premultiplied result. Layered COLRv0
+still applies foreground alpha only to its foreground layers.

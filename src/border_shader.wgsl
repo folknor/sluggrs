@@ -30,6 +30,7 @@ struct BorderVertexOutput {
     @location(3) @interpolate(flat) banding: vec4<f32>,
     @location(4) @interpolate(flat) fill_glyph: vec4<i32>,
     @location(5) @interpolate(flat) color: vec4<f32>,
+    @location(6) @interpolate(flat) clip: vec4<f32>,
 }
 
 @vertex
@@ -102,6 +103,7 @@ fn vs_border(instance: GlyphInstance, @builtin(vertex_index) vid: u32) -> Border
         0,
     );
     output.color = instance.color;
+    output.clip = instance.clip;
     return output;
 }
 
@@ -119,7 +121,8 @@ fn fs_mask(input: BorderVertexOutput) -> @location(0) f32 {
     // a shadow systematically bolder than the glyph casting it. Validation
     // refuses a spread on a filtered decoration, so the mask is always the
     // undilated glyph and this is the exact answer for it.
-    return fill_coverage(input);
+    let ems_per_pixel = max(fwidth(input.texcoord), vec2<f32>(1.0 / 65536.0));
+    return fill_coverage(input, ems_per_pixel);
 }
 
 /// The coverage the normal pipeline would produce for this fragment.
@@ -127,37 +130,9 @@ fn fs_mask(input: BorderVertexOutput) -> @location(0) f32 {
 /// This must track fs_main exactly - the extra sampling below 16 ppem and the
 /// brightness-dependent darkening below 48 ppem included - or the ring's inner
 /// edge will not meet the fill it is emitted alongside.
-fn fill_coverage(input: BorderVertexOutput) -> f32 {
-    let render_coord = input.texcoord;
-    let ems_per_pixel = max(fwidth(render_coord), vec2<f32>(1.0 / 65536.0));
-    let pixels_per_em = 1.0 / ems_per_pixel;
-    let ppem = input.pixels_per_em;
-
-    let glyph_base = u32(input.fill_glyph.x);
-    var band_max = input.fill_glyph.yz;
-    band_max.y &= 0x00FF;
-
-    var coverage = render_single(
-        render_coord, pixels_per_em, input.banding, glyph_base, band_max);
-
-    if (params.flags & 1u) != 0u {
-        if ppem < 16.0 {
-            let d = ems_per_pixel * (1.0 / 3.0);
-            let msaa = 0.25 * (
-                render_single(render_coord + vec2<f32>(-d.x, -d.y), pixels_per_em, input.banding, glyph_base, band_max) +
-                render_single(render_coord + vec2<f32>( d.x, -d.y), pixels_per_em, input.banding, glyph_base, band_max) +
-                render_single(render_coord + vec2<f32>(-d.x,  d.y), pixels_per_em, input.banding, glyph_base, band_max) +
-                render_single(render_coord + vec2<f32>( d.x,  d.y), pixels_per_em, input.banding, glyph_base, band_max)
-            );
-            coverage = mix(coverage, msaa, smoothstep(16.0, 8.0, ppem));
-        }
-        // Brightness comes from the UNCONVERTED fill RGB, as in fs_main.
-        if ppem < 48.0 {
-            let brightness = dot(input.color.rgb, vec3<f32>(0.299, 0.587, 0.114));
-            coverage = darken(coverage, brightness, ppem);
-        }
-    }
-    return coverage;
+fn fill_coverage(input: BorderVertexOutput, ems_per_pixel: vec2<f32>) -> f32 {
+    return mono_coverage(input.texcoord, ems_per_pixel, input.banding, input.fill_glyph,
+        input.pixels_per_em, input.color.rgb);
 }
 
 fn border_curve(base: u32, index: u32) -> mat3x2<f32> {
@@ -311,8 +286,9 @@ fn border_outer_coverage(input: BorderVertexOutput) -> f32 {
 @fragment
 fn fs_border(input: BorderVertexOutput) -> @location(0) vec4<f32> {
     let outer = border_outer_coverage(input);
-    let web = (params.flags & 2u) != 0u;
-    let ring_rgb = select(border.color.rgb, pow(border.color.rgb, vec3<f32>(2.2)), web);
+    let ems_per_pixel = max(fwidth(input.texcoord), vec2<f32>(1.0 / 65536.0));
+    if outside_clip(input.position.xy, input.clip) { discard; }
+    let ring_rgb = border.color.rgb;
 
     if border.mode != MODE_RING {
         let alpha = border.color.a * outer;
@@ -323,12 +299,12 @@ fn fs_border(input: BorderVertexOutput) -> @location(0) vec4<f32> {
     // premultiplied result. Compositing a ring under a separate fill draw
     // cannot reconstruct the union - source-over would give o - f(o-f) - so
     // the two contributions are summed here instead of blended.
-    let f = fill_coverage(input);
+    let f = fill_coverage(input, ems_per_pixel);
     // f <= outer is not guaranteed at small spread with stem darkening, and a
     // negative band would subtract light. Widening the outer edge is the
     // conservative resolution.
     let effective_outer = max(outer, f);
-    let fill_rgb = select(input.color.rgb, pow(input.color.rgb, vec3<f32>(2.2)), web);
+    let fill_rgb = input.color.rgb;
     let fill_alpha = input.color.a * f;
     let ring_alpha = border.color.a * (effective_outer - f);
     let alpha = fill_alpha + ring_alpha;

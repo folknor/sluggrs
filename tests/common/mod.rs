@@ -3,14 +3,7 @@
 use sluggrs_iced::GlyphInstance;
 use wgpu::util::DeviceExt;
 
-#[repr(C)]
-#[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
-struct Params {
-    screen_size: [f32; 2],
-    scroll_offset: [f32; 2],
-    flags: u32,
-    _pad: u32,
-}
+use sluggrs::Params;
 
 pub fn create_test_device() -> (wgpu::Device, wgpu::Queue) {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
@@ -98,6 +91,11 @@ pub fn render_coverage(
                         offset: 40,
                         shader_location: 3,
                     },
+                    wgpu::VertexAttribute {
+                        format: wgpu::VertexFormat::Float32x4,
+                        offset: 48,
+                        shader_location: 4,
+                    },
                 ],
             })],
             compilation_options: wgpu::PipelineCompilationOptions::default(),
@@ -133,7 +131,7 @@ pub fn render_coverage(
             screen_size: [1.0, 1.0],
             scroll_offset: [0.0, 0.0],
             flags: 0,
-            _pad: 0,
+            ..Params::default()
         }),
         usage: wgpu::BufferUsages::UNIFORM,
     });
@@ -149,6 +147,7 @@ pub fn render_coverage(
             color: [1.0; 4],
             glyph_offset: 0,
             cmd_texel_count: 0,
+            clip: sluggrs::UNBOUNDED_CLIP,
             depth: 0.0,
             ppem: 200.0,
         }),

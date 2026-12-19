@@ -15,14 +15,13 @@ struct ShadowParams {
     // would squeeze the whole padded source into it and scale the shadow.
     uv_rect: vec4<f32>,
     screen_size: vec2<f32>,
-    // Bit 1 matches the main shader's Params.flags: Web colour mode.
-    flags: u32,
     // NDC depth for this composite, taken from the glyphs whose mask it is.
     // Analytic decorations use each instance's own depth, so a shadow fixed
     // at zero would be occluded differently from the hard shadow beside it.
     // One quad can only carry one depth, so masks are partitioned by depth
     // on the CPU and each partition composites at its own.
     depth: f32,
+    _pad: u32,
 }
 
 @group(0) @binding(0) var<uniform> shadow: ShadowParams;
@@ -54,10 +53,6 @@ fn vs_shadow(@builtin(vertex_index) vid: u32) -> ShadowVertexOutput {
 @fragment
 fn fs_shadow(input: ShadowVertexOutput) -> @location(0) vec4<f32> {
     let coverage = textureSampleLevel(shadow_texture, shadow_sampler, input.uv, 0.0).r;
-    // Colour conversion happens HERE, on the tint, matching the fill and
-    // border shaders. The blurred coverage stays linear.
-    let web = (shadow.flags & 2u) != 0u;
-    let rgb = select(shadow.color.rgb, pow(shadow.color.rgb, vec3<f32>(2.2)), web);
     let alpha = shadow.color.a * coverage;
-    return vec4<f32>(rgb * alpha, alpha);
+    return vec4<f32>(shadow.color.rgb * alpha, alpha);
 }
