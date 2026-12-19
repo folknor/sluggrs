@@ -269,11 +269,6 @@ Worked in order, one implementer each, one green commit each. Remove an
 item's entry here once it lands; delete this document when the last lands
 (its settled contract having moved to `reference/` in core-6).
 
-- **core-5 snapshot approval.** Re-approve `emoji-colr` through the
-  snapshot receipt workflow. The reviewed output differs by 0.3% against
-  the 0.1% threshold. Publishing the renderer and its baseline together
-  requires brokkr to verify a source identity that excludes approval images.
-
 - **core-6 GPU contract and acceptance.** The contract and ABI written to
   `reference/`, the capability requirement, and the acceptance example
   below. Also a compile-time guarantee that `sluggrs::Atlas` is `Send`:
