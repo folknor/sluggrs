@@ -1,5 +1,8 @@
 # Slug PoC Investigation Summary
 
+The results below describe the proof of concept. The
+[core contract](../reference/core-api.md) specifies the current shader ABI.
+
 ## What works
 
 The proof-of-concept successfully renders text using GPU-evaluated bezier curves via the Slug algorithm:
@@ -97,8 +100,7 @@ crates/sluggrs/src/
 ├── outline.rs          # Font geometry extraction (exact)
 ├── prepare.rs          # GPU preparation (perturbed for solver)
 ├── band.rs             # Band acceleration structure
-├── simple_shader.wgsl  # Simplified Slug shader (no dilation)
-└── shader.wgsl         # Full Slug shader (with dilation, not yet wired up)
+└── simple_shader.wgsl  # Vector fill shader with half-pixel quad padding
 examples/
 └── demo.rs             # Standalone wgpu/winit demo (brokkr run demo)
 ```

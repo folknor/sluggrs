@@ -15,10 +15,8 @@ pub mod outline;
 pub mod prep;
 pub mod prepare;
 
+/// Core vector fill shader for the packed atlas and axis-aligned glyph instances.
 pub const SIMPLE_SHADER_WGSL: &str = include_str!("simple_shader.wgsl");
-// Full shader (with dilation) is not yet synced with simple_shader fixes.
-// Kept internal until it's brought up to parity.
-const _SHADER_WGSL: &str = include_str!("shader.wgsl");
 
 /// Per-instance vertex data for a glyph (matches GlyphInstance in shader).
 #[repr(C)]

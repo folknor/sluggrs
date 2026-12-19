@@ -1,8 +1,8 @@
 # sluggrs: Slug-Based Text Renderer for iced
 
-> **Note**: This design doc was written before the PoC. Some details
-> (module names, API signatures) may have evolved. See `src/` for the
-> current implementation and `TODO.md` for outstanding work.
+> This document records the original design proposal. File layouts, texture
+> bindings, vertex formats, and pipeline examples below describe that proposal.
+> The [core contract](../reference/core-api.md) specifies the current interface.
 
 Design doc for replacing cryoglyph (atlas-based) with a Slug-based (GPU curve evaluation) text renderer in the iced/wgpu pipeline.
 
@@ -158,7 +158,7 @@ sluggrs/
     ├── prepare.rs          Convert cosmic-text buffers → vertex data
     ├── render.rs           wgpu pipeline setup and draw calls
     ├── vertex.rs           Vertex attribute packing (5×vec4)
-    ├── shader.wgsl         Slug shaders translated from HLSL
+    ├── (shader module)    Proposed texture-backed Slug shader
     └── types.rs            TextArea, TextBounds, Color, Resolution, errors
 ```
 
@@ -266,7 +266,11 @@ pub struct SlugVertex {
 // 80 bytes per vertex, 320 bytes per glyph (4 vertices)
 ```
 
-### Shader translation (shader.wgsl)
+### Proposed shader translation
+
+The current core exports `SIMPLE_SHADER_WGSL` from
+`crates/sluggrs/src/simple_shader.wgsl`. It reads a packed storage buffer and
+expands axis-aligned quads by half a framebuffer pixel.
 
 The reference Slug shaders are 375 lines of HLSL. Translation to WGSL is mechanical:
 

@@ -102,8 +102,6 @@ dominated by compositor/surface, not text math.
 
 ## Polish
 
-- [ ] naga_oil for shader dedup - `#import` to share code between
-  simple_shader.wgsl and shader.wgsl. Eliminates copy-paste divergence.
 - [ ] Texture growth stress test with CJK, mixed fonts
 
 ### Parked

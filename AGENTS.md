@@ -24,8 +24,7 @@ resolution-independent, no texture atlas needed.
 - `prepare.rs` - Line segment perturbation and synthetic italic shear
 - `prep.rs` - Mono glyph preparation, paired with the adapter's commit_mono
 - `band.rs` - Spatial index for shader curve lookup
-- `simple_shader.wgsl` - Simplified Slug shader without dilation
-- `shader.wgsl` - Full Slug shader with dilation, currently unused
+- `simple_shader.wgsl` - Vector fill shader with half-pixel quad padding
 
 ### Other
 - `examples/demo.rs` - Standalone wgpu/winit demo
