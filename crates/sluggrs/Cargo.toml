@@ -1,0 +1,18 @@
+[package]
+name = "sluggrs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT OR Apache-2.0 OR Zlib"
+
+[features]
+hotpath = ["hotpath/hotpath"]
+hotpath-alloc = ["hotpath", "hotpath/hotpath-alloc"]
+
+[dependencies]
+bytemuck.workspace = true
+hotpath.workspace = true
+skrifa.workspace = true
+
+[lints]
+workspace = true

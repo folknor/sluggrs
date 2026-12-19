@@ -2,7 +2,13 @@
 
 GPU vector text rendering using the [Slug algorithm](https://terathon.com/blog/decade-slug.html). Evaluates quadratic bezier curves per-pixel in fragment shaders - resolution-independent, no texture atlas needed.
 
-Drop-in replacement for [cryoglyph](https://github.com/iced-rs/cryoglyph) in the [iced](https://github.com/iced-rs/iced) GUI framework's wgpu text rendering pipeline.
+The `sluggrs-iced` package is a drop-in replacement for [cryoglyph](https://github.com/iced-rs/cryoglyph) in the [iced](https://github.com/iced-rs/iced) GUI framework's wgpu text rendering pipeline.
+
+
+The workspace also provides the `sluggrs` core package with outline extraction,
+band building, glyph preparation, and the vector shader. The adapter owns
+the wgpu and cosmic-text integration, including shaping inputs, atlas uploads,
+and raster fallback.
 
 <div align="center">
 <img src="docs/public/sluggrs.png" alt="sluggrs screenshot" />

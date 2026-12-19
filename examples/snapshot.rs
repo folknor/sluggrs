@@ -20,7 +20,7 @@ use std::io::{self, BufWriter, Read};
 use std::time::Duration;
 
 use cosmic_text::{Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, Weight};
-use sluggrs::{
+use sluggrs_iced::{
     Cache, ColorMode, DecorationMode, Resolution, SwashCache, TextArea, TextAtlas, TextBounds,
     TextDecoration, TextRenderer, Viewport,
 };

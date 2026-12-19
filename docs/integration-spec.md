@@ -2,7 +2,7 @@
 
 ## Overview
 
-Replace cryoglyph (bitmap atlas text renderer) with sluggrs (GPU curve
+Replace cryoglyph (bitmap atlas text renderer) with sluggrs-iced (GPU curve
 evaluation) in iced's wgpu backend. The integration point is a single file:
 `iced/wgpu/src/text.rs` (~650 lines).
 
@@ -429,11 +429,16 @@ while GLES-style adapters without vertex storage are unsupported.
 
 ## Changes to iced
 
+Depend on the `sluggrs-iced` workspace package using the local dependency
+name `sluggrs`. The alias preserves iced's Rust imports and the adapter
+re-exports the integration types. The separate `sluggrs` package contains
+the outline and shader primitives and can be built without wgpu or cosmic-text.
+
 ### `iced/Cargo.toml` (workspace)
 
 ```diff
 -cryoglyph = { git = "https://github.com/iced-rs/cryoglyph.git", rev = "1d68895..." }
-+sluggrs = { git = "https://github.com/folknor/sluggrs.git", rev = "..." }
++sluggrs = { package = "sluggrs-iced", git = "https://github.com/folknor/sluggrs.git", rev = "..." }
 ```
 
 ### `iced/wgpu/Cargo.toml`

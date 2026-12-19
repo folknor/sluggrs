@@ -7,15 +7,8 @@ resolution-independent, no texture atlas needed.
 
 ## Project structure
 
-### Library (`src/`)
-- `lib.rs` - Public API, re-exports, cosmic_text re-exports, GlyphInstance,
-  shader constants
-- `outline.rs` - Glyph outline extraction via `skrifa`, cubic->quadratic
-  subdivision, COLR color emoji
-- `prepare.rs` - GPU preparation: line segment perturbation, FAKE_ITALIC shear
-- `prep.rs` - Mono glyph prep phase (`prepare_mono`), parallel-ready seam
-  paired with `text_atlas::commit_mono`
-- `band.rs` - Band acceleration structure (spatial index for shader curve lookup)
+### iced adapter (`src/`, root package `sluggrs-iced`)
+- `lib.rs` - Public API, core and cosmic_text re-exports, adapter shader sources
 - `glyph_cache.rs` - GlyphKey, GlyphEntry, GlyphMap for resolution-independent caching
 - `gpu_cache.rs` - Shared GPU state (shader, bind group layouts, pipeline cache)
 - `text_atlas.rs` - Curve + band texture management, glyph upload, texture growth
@@ -24,8 +17,15 @@ resolution-independent, no texture atlas needed.
   glyphs (absorbed from iced)
 - `viewport.rs` - Screen resolution uniform buffer
 - `types.rs` - Resolution, TextBounds, TextArea, ColorMode, error types
-- `simple_shader.wgsl` - Simplified Slug shader (no dilation)
-- `shader.wgsl` - Full Slug shader (with dilation, not yet wired up)
+### Core (`crates/sluggrs/src/`, package `sluggrs`)
+
+- `lib.rs` - GlyphInstance and vector shader sources
+- `outline.rs` - Glyph extraction via skrifa, cubic-to-quadratic conversion, COLR
+- `prepare.rs` - Line segment perturbation and synthetic italic shear
+- `prep.rs` - Mono glyph preparation, paired with the adapter's commit_mono
+- `band.rs` - Spatial index for shader curve lookup
+- `simple_shader.wgsl` - Simplified Slug shader without dilation
+- `shader.wgsl` - Full Slug shader with dilation, currently unused
 
 ### Other
 - `examples/demo.rs` - Standalone wgpu/winit demo
@@ -35,7 +35,14 @@ resolution-independent, no texture atlas needed.
   targets (email-client scale, mixed-locale, GPU timing)
 - `tests/` - Spike tests and unit tests (GPU-only tests are ignored by default)
 - `docs/` - Design docs, investigation log, integration spec
-- `repos/` - gitignored reference checkouts (cosmic-text, cryoglyph, ...)
+- `repos/` - gitignored reference checkouts (cosmic-text, cryoglyph, ...).
+  `repos/iced` is a read-only inspection copy of the iced fork
+  (`folknor/iced`, branch `sluggrs`): see `wgpu/src/text.rs` for how iced
+  drives sluggrs. The fork is developed elsewhere; never edit or build it here.
+- `research/gpui` - GPUI (`zed-industries/gpui`) pinned at tag `v0.3.0`, the
+  second consumer. Its wgpu renderer is `crates/gpui_renderer_wgpu`; glyphs
+  are painted through `Window::paint_glyph` in `crates/gpui/src/window.rs`
+  and drawn from the closed `Primitive` enum in `crates/gpui/src/scene.rs`.
 - `research/` (gitignored) - reference repos and docs: Slug reference shaders,
   fontations, cosmic-text, vello, mesa, wgpu-naga, gpuweb spec, Vulkan spec,
   NVIDIA shader guides, JCGT paper, and other Slug implementations.

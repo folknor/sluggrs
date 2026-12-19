@@ -10,7 +10,7 @@
 use std::time::Instant;
 
 use cosmic_text::{Attrs, Buffer, FontSystem, Metrics, Shaping};
-use sluggrs::{
+use sluggrs_iced::{
     Cache, ColorMode, Resolution, SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer,
     Viewport,
 };
@@ -25,7 +25,7 @@ use sluggrs::{
 static ALLOC: hotpath::CountingAllocator = hotpath::CountingAllocator::new();
 
 fn main() {
-    let _guard = hotpath::HotpathGuardBuilder::new("sluggrs::hotpath")
+    let _guard = hotpath::HotpathGuardBuilder::new("sluggrs_iced::hotpath")
         .percentiles(&[50.0, 95.0, 99.0])
         .functions_limit(0)
         .build();
@@ -279,7 +279,7 @@ impl RenderHarness {
         None
     }
 
-    fn prepare_text(&mut self, text: &str) -> Result<(), sluggrs::PrepareError> {
+    fn prepare_text(&mut self, text: &str) -> Result<(), sluggrs_iced::PrepareError> {
         let metrics = Metrics::new(16.0, 20.0);
         let mut buffer = Buffer::new(&mut self.font_system, metrics);
         buffer.set_text(text, &Attrs::new(), Shaping::Advanced, None);

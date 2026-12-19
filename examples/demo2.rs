@@ -1,7 +1,7 @@
 //! Interactive sluggrs demo using the library's TextRenderer/TextAtlas pipeline.
 //! Arrow keys to scroll, mouse wheel to zoom, E to toggle MSAA+stem darkening.
 
-use sluggrs::{
+use sluggrs_iced::{
     Cache, ColorMode, Resolution, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport,
 };
 

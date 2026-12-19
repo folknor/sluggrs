@@ -76,6 +76,14 @@ fonts = [
 [test]
 debug = true
 
+[[check]]
+name = "workspace"
+
+# Check the core without features contributed by the adapter's dependencies.
+[[check]]
+name = "core"
+packages = ["sluggrs"]
+
 # Script benches (brokkr man bench). Every example bench shares one script:
 # the example does its own timing and prints key=value lines on stderr, which
 # the script stores in record.kv.

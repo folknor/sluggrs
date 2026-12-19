@@ -2036,6 +2036,15 @@ name = "sluggrs"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "hotpath",
+ "skrifa 0.44.0",
+]
+
+[[package]]
+name = "sluggrs-iced"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
  "cosmic-text",
  "env_logger",
  "hotpath",
@@ -2044,6 +2053,7 @@ dependencies = [
  "pollster",
  "rustc-hash 2.1.5",
  "skrifa 0.44.0",
+ "sluggrs",
  "wgpu",
  "wgpu-profiler",
  "winit",

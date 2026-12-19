@@ -1,6 +1,6 @@
-use sluggrs::band::{self, CurveLocation, build_bands};
-use sluggrs::outline::GlyphOutline;
-use sluggrs::outline::{
+use sluggrs_iced::band::{self, CurveLocation, build_bands};
+use sluggrs_iced::outline::GlyphOutline;
+use sluggrs_iced::outline::{
     CMD_DRAW_GRADIENT, CMD_DRAW_SOLID, ColorGlyphInfo, char_to_glyph_id, encode_colr_v1,
     extract_color_info, extract_outline,
 };
@@ -215,7 +215,7 @@ fn prepare_text(
                 band_count,
                 band_count,
                 Vec::new(),
-                &mut sluggrs::band::BandScratch::default(),
+                &mut sluggrs_iced::band::BandScratch::default(),
             );
             let [min_x, min_y, max_x, max_y] = outline.bounds;
             let screen_x = cursor_x + min_x * scale;
@@ -1099,7 +1099,7 @@ async fn init_render_state(window: Arc<Window>) -> RenderState {
     // --- Shader ---
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("slug shader"),
-        source: wgpu::ShaderSource::Wgsl(sluggrs::SIMPLE_SHADER_WGSL.into()),
+        source: wgpu::ShaderSource::Wgsl(sluggrs_iced::SIMPLE_SHADER_WGSL.into()),
     });
 
     // --- Bind group layouts ---

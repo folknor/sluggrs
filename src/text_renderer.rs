@@ -650,8 +650,7 @@ impl TextRenderer {
     ///    for misses, walk visible runs and collect work items + distinct keys.
     /// 2. Resolve distinct missing glyph keys (extract+upload). Future-parallel.
     /// 3. Walk plans in input order; emit instances per area; populate cache.
-    #[allow(clippy::too_many_arguments)]
-    #[hotpath::measure]
+    ///
     /// `encoder` is mutable because a filtered (blurred) decoration encodes
     /// its own render passes here: the source mask and the two blur passes.
     /// They cannot go in `render`, which runs inside the caller's already
@@ -664,6 +663,8 @@ impl TextRenderer {
     /// and blur pass and leaves blurred shadows empty - the encoder was
     /// previously unused, so that pattern used to be harmless. Either use one
     /// encoder for both phases, or submit the prepare encoder first.
+    #[allow(clippy::too_many_arguments)]
+    #[hotpath::measure]
     pub fn prepare_with_depth<'a>(
         &mut self,
         device: &Device,

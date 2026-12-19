@@ -11,7 +11,7 @@
 use std::time::Instant;
 
 use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Weight};
-use sluggrs::{
+use sluggrs_iced::{
     Cache, ColorMode, Resolution, SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer,
     Viewport,
 };
@@ -225,7 +225,7 @@ const EMAILS: &[EmailMessage] = &[
 // -- Main --------------------------------------------------------------------
 
 fn main() {
-    let _guard = hotpath::HotpathGuardBuilder::new("sluggrs::email_bench")
+    let _guard = hotpath::HotpathGuardBuilder::new("sluggrs_iced::email_bench")
         .percentiles(&[50.0, 95.0, 99.0])
         .functions_limit(0)
         .build();
@@ -568,7 +568,7 @@ impl RenderHarness {
         }
     }
 
-    fn prepare_areas(&mut self, areas: &[TextArea]) -> Result<(), sluggrs::PrepareError> {
+    fn prepare_areas(&mut self, areas: &[TextArea]) -> Result<(), sluggrs_iced::PrepareError> {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });

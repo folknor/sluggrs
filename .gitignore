@@ -5,6 +5,7 @@ data
 .codex
 .plans
 .claude
+notes/spar-loop
 .brokkr/*
 !.brokkr/results.db
 examples/fonts/TisaPro-Regular.otf

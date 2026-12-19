@@ -26,7 +26,7 @@ The proof-of-concept successfully renders text using GPU-evaluated bezier curves
 
    **Fix**: Perturb line segments on the CPU side during GPU preparation (`prepare_outline`). The control point p2 is offset by a tiny amount along the edge normal, turning the degenerate quadratic into a genuine (but visually imperceptible) curve. The shader's quadratic solver then always has a nonzero `a` coefficient and works correctly.
 
-   This fix is applied in `src/prepare.rs`, keeping `src/outline.rs` exact for non-rendering use cases. Several shader-side approaches were attempted first (degenerate edge guards, bias functions, dedicated linear solvers) but all either failed to fully fix the issue or broke other glyphs.
+   This fix is applied in `crates/sluggrs/src/prepare.rs`, keeping `crates/sluggrs/src/outline.rs` exact for non-rendering use cases. Several shader-side approaches were attempted first (degenerate edge guards, bias functions, dedicated linear solvers) but all either failed to fully fix the issue or broke other glyphs.
 
 6. **Band texture width mismatch** - The shaders hardcode a 4096-wide band texture with row wrapping (`calc_band_loc`), but the demo was uploading a single row sized to content. Fixed by padding to `BAND_TEXTURE_WIDTH` and computing correct row count.
 
@@ -92,7 +92,7 @@ The crate separates concerns into three stages:
 ## Files
 
 ```
-src/
+crates/sluggrs/src/
 ├── lib.rs              # Re-exports, shader constants
 ├── outline.rs          # Font geometry extraction (exact)
 ├── prepare.rs          # GPU preparation (perturbed for solver)
@@ -100,5 +100,5 @@ src/
 ├── simple_shader.wgsl  # Simplified Slug shader (no dilation)
 └── shader.wgsl         # Full Slug shader (with dilation, not yet wired up)
 examples/
-└── demo.rs             # Standalone wgpu/winit demo (cargo run --example demo)
+└── demo.rs             # Standalone wgpu/winit demo (brokkr run demo)
 ```

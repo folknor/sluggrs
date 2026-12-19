@@ -299,7 +299,9 @@ impl Cache {
         });
         let shader = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("sluggrs border shader"),
-            source: ShaderSource::Wgsl(std::borrow::Cow::Borrowed(crate::BORDER_SHADER_WGSL)),
+            source: ShaderSource::Wgsl(std::borrow::Cow::Borrowed(
+                crate::BORDER_SHADER_WGSL.as_str(),
+            )),
         });
         // A fill-owning Ring keeps the caller's state verbatim; only an
         // underlay strips writes.
@@ -395,7 +397,9 @@ impl Cache {
         });
         let shader = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("sluggrs mask shader"),
-            source: ShaderSource::Wgsl(std::borrow::Cow::Borrowed(crate::BORDER_SHADER_WGSL)),
+            source: ShaderSource::Wgsl(std::borrow::Cow::Borrowed(
+                crate::BORDER_SHADER_WGSL.as_str(),
+            )),
         });
         let pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
             label: Some("sluggrs mask pipeline"),

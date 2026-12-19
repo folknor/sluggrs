@@ -3,12 +3,12 @@
 use std::time::Instant;
 
 use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache};
-use sluggrs::{
+use sluggrs_iced::{
     Cache, ColorMode, Resolution, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport,
 };
 
 fn main() {
-    let _guard = hotpath::HotpathGuardBuilder::new("sluggrs::atlas_repopulate")
+    let _guard = hotpath::HotpathGuardBuilder::new("sluggrs_iced::atlas_repopulate")
         .functions_limit(0)
         .build();
     let (device, queue) = device();
@@ -134,7 +134,7 @@ fn prepare(
     font_system: &mut FontSystem,
     swash_cache: &mut SwashCache,
     buffer: &Buffer,
-) -> Result<(), sluggrs::PrepareError> {
+) -> Result<(), sluggrs_iced::PrepareError> {
     let mut encoder =
         device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
     renderer.prepare(

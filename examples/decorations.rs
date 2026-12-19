@@ -13,7 +13,7 @@
 //! physical scaling), B toggles all decorations off for an A/B against the
 //! plain path, E toggles MSAA + stem darkening.
 
-use sluggrs::{
+use sluggrs_iced::{
     Cache, ColorMode, DecorationMode, Resolution, TextArea, TextAtlas, TextBounds, TextDecoration,
     TextRenderer, Viewport,
 };

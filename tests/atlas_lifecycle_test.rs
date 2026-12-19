@@ -7,7 +7,7 @@
 //!     cargo test --test atlas_lifecycle_test -- --ignored --nocapture
 
 use cosmic_text::{Attrs, Buffer, FontSystem, Metrics, Shaping};
-use sluggrs::{
+use sluggrs_iced::{
     Cache, ColorMode, RenderError, Resolution, SwashCache, TextArea, TextAtlas, TextBounds,
     TextRenderer, Viewport,
 };
@@ -100,7 +100,7 @@ impl TestHarness {
     /// Prepare a text area containing the given string. Returns Ok(()) on success.
     /// This drives glyph extraction, outline preparation, and atlas upload
     /// through the public TextRenderer::prepare path.
-    fn prepare_text(&mut self, text: &str) -> Result<(), sluggrs::PrepareError> {
+    fn prepare_text(&mut self, text: &str) -> Result<(), sluggrs_iced::PrepareError> {
         let metrics = Metrics::new(24.0, 30.0);
         let mut buffer = Buffer::new(&mut self.font_system, metrics);
         buffer.set_text(text, &Attrs::new(), Shaping::Advanced, None);
