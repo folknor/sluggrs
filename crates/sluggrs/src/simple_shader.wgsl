@@ -34,13 +34,12 @@ fn read_texel(idx: u32) -> vec4<i32> {
     return vec4<i32>(unpack_lo(ab), unpack_hi(ab), unpack_lo(cd), unpack_hi(cd));
 }
 
-/// Read a raw i32 directly from the flat buffer (for COLRv1 unpacked data).
+/// Read a raw i32 directly from the flat buffer (for unpacked color data).
 fn read_raw(idx: u32) -> i32 { return atlas[idx]; }
 
 /// Read 4 raw (non-packed) i32 values as a vec4.
-/// COLRv1 commands and data are stored unpacked: each old "texel" of 4 i32
+/// Color commands and data are stored unpacked: each old "texel" of 4 i32
 /// values occupies 4 consecutive slots in the flat buffer (2 packed texels).
-/// `texel_idx` is the COLRv1 texel index; actual buffer offset = texel_idx * 4.
 fn read_raw4(base: u32) -> vec4<i32> {
     return vec4<i32>(atlas[base], atlas[base + 1u], atlas[base + 2u], atlas[base + 3u]);
 }
@@ -343,6 +342,24 @@ fn unpack_color(rg: i32, ba: i32, foreground: vec3<f32>) -> vec4<f32> {
     return color;
 }
 
+fn filtered_coverage(
+    coord: vec2<f32>, pixels_per_em: vec2<f32>, band_transform: vec4<f32>,
+    base: u32, band_max: vec2<i32>, ems_per_pixel: vec2<f32>, ppem: f32,
+) -> f32 {
+    let center = render_single(coord, pixels_per_em, band_transform, base, band_max);
+    if (params.flags & 1u) == 0u || ppem >= 16.0 {
+        return center;
+    }
+    let d = ems_per_pixel / 3.0;
+    let taps = 0.25 * (
+        render_single(coord + vec2<f32>(-d.x, -d.y), pixels_per_em, band_transform, base, band_max) +
+        render_single(coord + vec2<f32>( d.x, -d.y), pixels_per_em, band_transform, base, band_max) +
+        render_single(coord + vec2<f32>(-d.x,  d.y), pixels_per_em, band_transform, base, band_max) +
+        render_single(coord + vec2<f32>( d.x,  d.y), pixels_per_em, band_transform, base, band_max)
+    );
+    return mix(center, taps, 1.0 - smoothstep(8.0, 16.0, ppem));
+}
+
 // Evaluate coverage for a sub-glyph whose header is at blob_base + sub_offset.
 // Sub-glyph header layout (3 packed texels = 6 i32 slots):
 //   texel 0: band_max_x, band_max_y (packed i16 pair) + padding
@@ -352,6 +369,8 @@ fn render_sub_glyph(
     pixels_per_em: vec2<f32>,
     blob_base: u32,
     sub_offset: u32,
+    ems_per_pixel: vec2<f32>,
+    ppem: f32,
 ) -> f32 {
     let header_base = blob_base + sub_offset;
     let h0 = read_texel(header_base);
@@ -367,7 +386,7 @@ fn render_sub_glyph(
     );
     // Sub-glyph band+curve data starts right after the 3-texel header
     let sub_glyph_base = header_base + 3u;
-    return render_single(render_coord, pixels_per_em, band_transform, sub_glyph_base, band_max);
+    return filtered_coverage(render_coord, pixels_per_em, band_transform, sub_glyph_base, band_max, ems_per_pixel, ppem);
 }
 
 // Porter-Duff and blend mode compositing.
@@ -405,10 +424,10 @@ fn composite_colors(src: vec4<f32>, dst: vec4<f32>, mode: i32) -> vec4<f32> {
         case 12: { return min(src + dst, vec4<f32>(1.0)); }
         // 13: Screen
         case 13: { return src + dst - src * dst; }
-        // 14: Multiply
-        case 14: { return src * dst + src * (1.0 - da) + dst * (1.0 - sa); }
-        // Fallback: SourceOver
-        default: { return src + dst * (1.0 - sa); }
+        // 23: Multiply
+        case 23: { return src * dst + src * (1.0 - da) + dst * (1.0 - sa); }
+        // Admission rejects unknown modes.
+        default: { return vec4<f32>(0.0); }
     }
 }
 
@@ -433,7 +452,7 @@ fn evaluate_color_line(raw_base: u32, num_stops: i32, t: f32, foreground: vec3<f
     var c1 = c0;
     var t0 = t_first;
     var t1 = t_first;
-    for (var i = 1; i < num_stops && i < 16; i++) {
+    for (var i = 1; i < num_stops; i++) {
         let s = read_raw4(raw_base + u32(i) * 4u);
         t1 = read_fixed(s.x, s.y);
         c1 = unpack_color(s.z, s.w, foreground);
@@ -455,28 +474,32 @@ fn eval_linear_gradient(p0: vec2<f32>, p1: vec2<f32>, uv: vec2<f32>) -> f32 {
     return dot(uv - p0, d) / len_sq;
 }
 
-// Evaluate radial gradient between two circles (c0,r0) and (c1,r1).
-fn eval_radial_gradient(c0: vec2<f32>, r0: f32, c1: vec2<f32>, r1: f32, uv: vec2<f32>) -> f32 {
+// Solve |uv - (c0 + t * cd)|^2 = (r0 + t * rd)^2.
+// Return (t, has_solution). A point outside the cone is unpainted.
+fn eval_radial_gradient(c0: vec2<f32>, r0: f32, c1: vec2<f32>, r1: f32, uv: vec2<f32>) -> vec2<f32> {
     let cd = c1 - c0;
     let rd = r1 - r0;
     let pd = uv - c0;
-    let a = dot(cd, cd) - rd * rd;
-    let b = dot(pd, cd) - r0 * rd;
+    let cd_sq = dot(cd, cd);
+    let a = cd_sq - rd * rd;
+    let b = dot(pd, cd) + r0 * rd;
     let c = dot(pd, pd) - r0 * r0;
 
-    if abs(a) < 1e-6 {
-        if abs(b) < 1e-6 { return 0.0; }
-        return -c / (2.0 * b);
+    if abs(a) <= 1e-6 * (cd_sq + rd * rd) {
+        if b == 0.0 { return vec2<f32>(0.0); }
+        let t = c / (2.0 * b);
+        return vec2<f32>(t, select(0.0, 1.0, r0 + t * rd >= 0.0));
     }
     let disc = b * b - a * c;
-    if disc < 0.0 { return 0.0; }
+    if disc < 0.0 { return vec2<f32>(0.0); }
     let sq = sqrt(disc);
-    // Pick largest t where radius is non-negative
-    let t1 = (b + sq) / a;
-    let t2 = (b - sq) / a;
-    if r0 + t1 * rd >= 0.0 { return t1; }
-    if r0 + t2 * rd >= 0.0 { return t2; }
-    return 0.0;
+    let q = b + select(-sq, sq, b >= 0.0);
+    var roots = vec2<f32>(b / a);
+    if q != 0.0 { roots = vec2<f32>(q / a, c / q); }
+    let hi = max(roots.x, roots.y);
+    let lo = min(roots.x, roots.y);
+    if r0 + hi * rd >= 0.0 { return vec2<f32>(hi, 1.0); }
+    return vec2<f32>(lo, select(0.0, 1.0, r0 + lo * rd >= 0.0));
 }
 
 // Evaluate sweep (conical) gradient.
@@ -498,22 +521,24 @@ fn read_inv_transform(raw_base: u32) -> mat3x3<f32> {
     let t1 = read_raw4(raw_base + 4u);
     let t2 = read_raw4(raw_base + 8u);
     return mat3x3<f32>(
-        read_fixed(t0.x, t0.y), read_fixed(t0.z, t0.w), 0.0,
-        read_fixed(t1.x, t1.y), read_fixed(t1.z, t1.w), 0.0,
-        read_fixed(t2.x, t2.y), read_fixed(t2.z, t2.w), 1.0,
+        bitcast<f32>(t0.x), bitcast<f32>(t1.x), 0.0,
+        bitcast<f32>(t0.z), bitcast<f32>(t1.z), 0.0,
+        bitcast<f32>(t2.x), bitcast<f32>(t2.z), 1.0,
     );
 }
 
-// Main COLRv1 command interpreter.
-// blob_base and cmd_count are in packed texel units. COLRv1 commands
+// Main color command interpreter.
+// blob_base and cmd_texels are in packed texel units. Color commands
 // and auxiliary data are stored as raw i32 values (4 per old texel = 2
 // packed texels). Sub-glyph offsets are in packed texel units.
 fn render_color(
     render_coord: vec2<f32>,
     pixels_per_em: vec2<f32>,
     blob_base: u32,
-    cmd_count: u32,
+    cmd_texels: u32,
     foreground: vec3<f32>,
+    ems_per_pixel: vec2<f32>,
+    ppem: f32,
 ) -> vec4<f32> {
     var stack: array<vec4<f32>, 8>;
     stack[0] = vec4<f32>(0.0);
@@ -522,21 +547,21 @@ fn render_color(
     // Raw i32 cursor: each packed texel = 2 raw i32s, each old texel = 4 raw i32s
     let raw_base = blob_base * 2u;
     var raw_cursor: u32 = raw_base;
-    let raw_end = raw_base + cmd_count * 2u;
+    let raw_end = raw_base + cmd_texels * 2u;
 
-    for (var iter = 0u; iter < 64u && raw_cursor < raw_end; iter++) {
+    while raw_cursor < raw_end {
         let cmd = read_raw4(raw_cursor);
         raw_cursor += 4u; // each command = 4 raw i32 values
 
         switch cmd.x {
             case 1: { // CMD_PUSH_GROUP
-                sp = min(sp + 1, 7);
+                sp += 1;
                 stack[sp] = vec4<f32>(0.0);
             }
             case 2: { // CMD_DRAW_SOLID
                 let sub_offset = u32(cmd.y); // in packed texel units
                 let draw_color = unpack_color(cmd.z, cmd.w, foreground);
-                let coverage = render_sub_glyph(render_coord, pixels_per_em, blob_base, sub_offset);
+                let coverage = render_sub_glyph(render_coord, pixels_per_em, blob_base, sub_offset, ems_per_pixel, ppem);
                 let premul = vec4<f32>(draw_color.rgb * draw_color.a * coverage, draw_color.a * coverage);
                 stack[sp] = composite_colors(premul, stack[sp], 3);
             }
@@ -552,6 +577,7 @@ fn render_color(
                 let uv = (inv_mat * vec3<f32>(render_coord, 1.0)).xy;
 
                 var grad_t: f32 = 0.0;
+                var paint_defined = true;
 
                 switch gradient_type {
                     case 0: { // Linear
@@ -572,7 +598,9 @@ fn render_color(
                         let c1x = read_fixed(g1.z, g1.w);
                         let c1y = read_fixed(g2.x, g2.y);
                         let r1 = read_fixed(g2.z, g2.w);
-                        grad_t = eval_radial_gradient(c0, r0, vec2<f32>(c1x, c1y), r1, uv);
+                        let radial = eval_radial_gradient(c0, r0, vec2<f32>(c1x, c1y), r1, uv);
+                        grad_t = radial.x;
+                        paint_defined = radial.y != 0.0;
                     }
                     case 2: { // Sweep
                         let g0 = read_raw4(raw_cursor);
@@ -587,25 +615,26 @@ fn render_color(
                 }
 
                 // Color stops immediately follow gradient params
-                let grad_color = evaluate_color_line(raw_cursor, num_stops, grad_t, foreground);
-                raw_cursor += u32(num_stops) * 4u; // skip past color stops
+                let stops_base = raw_cursor;
+                raw_cursor += u32(num_stops) * 4u;
+                if !paint_defined { continue; }
+                let grad_color = evaluate_color_line(stops_base, num_stops, grad_t, foreground);
 
-                let coverage = render_sub_glyph(render_coord, pixels_per_em, blob_base, sub_offset);
+                let coverage = render_sub_glyph(render_coord, pixels_per_em, blob_base, sub_offset, ems_per_pixel, ppem);
                 let premul = vec4<f32>(grad_color.rgb * grad_color.a * coverage, grad_color.a * coverage);
                 stack[sp] = composite_colors(premul, stack[sp], 3);
             }
             case 4: { // CMD_POP_GROUP
                 let mode = cmd.y;
-                let popped = stack[max(sp, 0)];
-                sp = max(sp - 1, 0);
+                let popped = stack[sp];
+                sp -= 1;
                 stack[sp] = composite_colors(popped, stack[sp], mode);
             }
             default: {}
         }
     }
 
-    if sp >= 0 { return stack[sp]; }
-    return vec4<f32>(0.0);
+    return stack[0];
 }
 
 fn outside_clip(position: vec2<f32>, bounds: vec4<f32>) -> bool {
@@ -621,22 +650,9 @@ fn mono_coverage(
     var band_max = glyph_data.yz;
     band_max.y &= 0x00FF;
 
-    // Single-sample coverage
-    var coverage = render_single(render_coord, pixels_per_em, band_transform, glyph_base, band_max);
+    var coverage = filtered_coverage(render_coord, pixels_per_em, band_transform, glyph_base, band_max, ems_per_pixel, ppem);
 
     if (params.flags & 1u) != 0u {
-        // 4x MSAA for small sizes: blend in gradually from 16ppem down to 8ppem
-        if ppem < 16.0 {
-            let d = ems_per_pixel * (1.0 / 3.0);
-            let msaa = 0.25 * (
-                render_single(render_coord + vec2<f32>(-d.x, -d.y), pixels_per_em, band_transform, glyph_base, band_max) +
-                render_single(render_coord + vec2<f32>( d.x, -d.y), pixels_per_em, band_transform, glyph_base, band_max) +
-                render_single(render_coord + vec2<f32>(-d.x,  d.y), pixels_per_em, band_transform, glyph_base, band_max) +
-                render_single(render_coord + vec2<f32>( d.x,  d.y), pixels_per_em, band_transform, glyph_base, band_max)
-            );
-            coverage = mix(coverage, msaa, smoothstep(16.0, 8.0, ppem));
-        }
-
         // Stem darkening: brightness-aware gamma for thin stems at small sizes.
         // No-op above 48ppem (exponent = 1.0), so skip the pow entirely.
         if ppem < 48.0 && (params.flags & 4u) == 0u {
@@ -671,10 +687,10 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 
     if outside_clip(input.position.xy, input.clip) { discard; }
 
-    // COLRv1 color glyph: glyph_data.w holds command count (non-zero).
+    // A nonzero packed command span identifies a color glyph.
     if glyph_data.w != 0 {
-        let cmd_count = u32(glyph_data.w);
-        return render_color(render_coord, pixels_per_em, glyph_base, cmd_count, input.color.rgb) * input.color.a;
+        let cmd_texels = u32(glyph_data.w);
+        return render_color(render_coord, pixels_per_em, glyph_base, cmd_texels, input.color.rgb, ems_per_pixel, ppem) * input.color.a;
     }
 
     let coverage = mono_coverage(render_coord, ems_per_pixel, band_transform, glyph_data, ppem, input.color.rgb);

@@ -4,10 +4,10 @@ mod atlas;
 mod blob_cache;
 pub mod glyph;
 pub use atlas::{
-    Atlas, ColorEntry, MonoOwner, Resolved, SealedFrame, Supplement, SupplementError,
-    SupplementKind,
+    Atlas, MonoOwner, Resolved, SealedFrame, Supplement, SupplementError, SupplementKind,
 };
 pub use blob_cache::BlobCacheStats;
+pub use glyph::ColorEntry;
 pub mod band;
 mod font;
 pub use font::{FontError, FontKey, OutlineKey, VariationError, VariationKey};
@@ -31,15 +31,15 @@ pub struct GlyphInstance {
     /// Straight foreground in the blend working space. Alpha is glyph opacity.
     pub color: [f32; 4],
     pub glyph_offset: u32,
-    pub cmd_texel_count: u32,
+    pub cmd_texels: u32,
     pub depth: f32,
     pub ppem: f32,
     /// Final framebuffer bounds: left, top, right, bottom.
     pub clip: [f32; 4],
 }
 
-/// Place a mono glyph or COLRv1 command glyph at a baseline in screen pixels.
-/// Layered COLRv0 glyphs currently require one instance per layer.
+/// Place a vector glyph at a baseline in screen pixels.
+/// Both COLR formats use one instance.
 pub fn glyph_instance(
     entry: &Resolved,
     baseline_origin: [f32; 2],
@@ -48,13 +48,13 @@ pub fn glyph_instance(
     clip: [f32; 4],
     depth: f32,
 ) -> Option<GlyphInstance> {
-    let (bounds, units_per_em, glyph_offset, cmd_texel_count) = match entry {
+    let (bounds, units_per_em, glyph_offset, cmd_texels) = match entry {
         Resolved::Mono(entry) => (entry.bounds, entry.units_per_em, entry.glyph_offset, 0),
-        Resolved::Color(ColorEntry::Commands(entry)) => (
+        Resolved::Color(entry) => (
             entry.bounds,
             entry.units_per_em,
             entry.glyph_offset,
-            entry.cmd_texel_count,
+            entry.cmd_texels,
         ),
         _ => return None,
     };
@@ -69,7 +69,7 @@ pub fn glyph_instance(
         ],
         color,
         glyph_offset,
-        cmd_texel_count,
+        cmd_texels,
         depth,
         ppem,
         clip,
@@ -112,7 +112,7 @@ mod glyph_instance_tests {
         assert_eq!(offset_of!(GlyphInstance, screen_rect), 0);
         assert_eq!(offset_of!(GlyphInstance, color), 16);
         assert_eq!(offset_of!(GlyphInstance, glyph_offset), 32);
-        assert_eq!(offset_of!(GlyphInstance, cmd_texel_count), 36);
+        assert_eq!(offset_of!(GlyphInstance, cmd_texels), 36);
         assert_eq!(offset_of!(GlyphInstance, depth), 40);
         assert_eq!(offset_of!(GlyphInstance, ppem), 44);
         assert_eq!(offset_of!(GlyphInstance, clip), 48);

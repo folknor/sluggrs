@@ -28,7 +28,7 @@ pub struct TextBounds {
 /// convolution of the whole glyph mask rather than a function of the nearest
 /// boundary distance.
 ///
-/// COLRv0 layers, COLRv1 glyphs, and raster fallback glyphs are deliberately
+/// Color glyphs, and raster fallback glyphs are deliberately
 /// excluded. Raster fallback is rendered in the renderer's final raster tail,
 /// after all per-area vector decoration and fill draws.
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -234,7 +234,7 @@ Cryoglyph: Collects `GlyphToRender` instances (pos, atlas UV, color, depth),
 uploads vertex buffer, draws instanced triangle strips.
 
 sluggrs: Collects 64-byte `GlyphInstance` instances (screen_rect, color,
-glyph_offset, cmd_texel_count, depth, ppem, clip), uploads vertex buffer, draws instanced
+glyph_offset, cmd_texels, depth, ppem, clip), uploads vertex buffer, draws instanced
 triangle strips. The vertex format is different but the flow is the same.
 
 ```rust
@@ -492,6 +492,16 @@ The raster mask path uses the adapter's converted tint.
 The vector instance clip uses final framebuffer pixels. The adapter uses
 unbounded clips and keeps its existing TextBounds culling and host scissor.
 The blur mask pass works in mask-local coordinates with unbounded clips.
-COLRv1 uses the supplied foreground for foreground paints and multiplies
-instance opacity over the completed premultiplied result. Layered COLRv0
-still applies foreground alpha only to its foreground layers.
+Both COLR formats use one instance per glyph. Foreground paints use the
+instance RGB, and instance alpha multiplies the completed premultiplied
+result once. At small sizes, the optional supersample filter runs on each
+draw's coverage before compositing.
+
+The vector atlas admits at most 256 solid draws for COLRv0 and 64
+instructions for COLRv1, with at most seven nested groups, 16 stops per
+gradient, and 2048 packed command texels. A packed texel contains two
+32-bit words. The encoder rejects explicit outline clips, clip boxes
+whose containment it cannot establish, unsupported composite modes and
+gradient extensions. Rejected programs and atlas capacity overflows
+both route to the adapter's raster path. Color availability there
+depends on the representations and formats supported by the rasterizer.

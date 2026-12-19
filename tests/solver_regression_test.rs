@@ -199,3 +199,36 @@ fn solver_cancellation_regression() {
         );
     }
 }
+
+#[test]
+#[ignore = "Requires GPU or software renderer (wgpu adapter)"]
+fn colr_radial_gradient_selects_the_largest_valid_root() {
+    let (device, queue) = common::create_test_device();
+    let source = format!(
+        "{SIMPLE_SHADER_WGSL}\n{}",
+        r"
+@fragment
+fn fs_radial() -> @location(0) vec4<f32> {
+    let c0 = vec2<f32>(0.0);
+    let p = vec2<f32>(3.0, 0.0);
+    let concentric = eval_radial_gradient(c0, 2.0, c0, 6.0, p);
+    let linear = eval_radial_gradient(c0, 2.0, vec2<f32>(2.0, 0.0), 4.0, p);
+    let two_roots = eval_radial_gradient(c0, 2.0, vec2<f32>(4.0, 0.0), 3.0, p);
+    let outside = eval_radial_gradient(c0, 2.0, vec2<f32>(4.0, 0.0), 2.0, vec2<f32>(0.0, 3.0));
+    let valid = concentric.y == 1.0 && abs(concentric.x - 0.25) < 1e-6
+        && linear.y == 1.0 && abs(linear.x - 0.25) < 1e-6
+        && two_roots.y == 1.0 && abs(two_roots.x - 5.0 / 3.0) < 1e-6
+        && outside.y == 0.0;
+    return vec4<f32>(select(0.0, 1.0, valid));
+}
+",
+    );
+    let coverage = common::render_coverage(
+        &device,
+        &queue,
+        "fs_radial",
+        source,
+        &glyph_data(Axis::Horizontal),
+    );
+    assert!(coverage > 0.99, "radial gradient witness failed");
+}

@@ -1,6 +1,6 @@
 //! Pure CPU-side glyph blob preparation, separated from atlas commit.
 //!
-//! The mono / COLRv0 paths split into two phases:
+//! Mono glyph preparation splits into two phases:
 //! 1. **Prepare** (this module): outline → packed i32 blob + metadata.
 //!    Pure, scratch-buffer-driven, parallelizable across glyphs.
 //! 2. **Commit** (`text_atlas`): blob → atlas buffer + cursor advance.

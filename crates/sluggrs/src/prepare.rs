@@ -8,7 +8,7 @@ use crate::outline::GlyphOutline;
 
 /// Italic shear factor: tan(14°) ≈ 0.2493, matching cosmic_text's
 /// swash integration for FAKE_ITALIC.
-const ITALIC_SHEAR: f32 = 0.2493;
+pub(crate) const ITALIC_SHEAR: f32 = 0.2493;
 
 /// Apply a fake-italic shear transform to a glyph outline.
 ///

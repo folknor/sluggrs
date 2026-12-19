@@ -88,7 +88,7 @@ impl Cache {
                     offset: 16,
                     shader_location: 1,
                 },
-                // glyph_offset, cmd_texel_count
+                // glyph_offset, cmd_texels
                 wgpu::VertexAttribute {
                     format: VertexFormat::Uint32x2,
                     offset: 32,

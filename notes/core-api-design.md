@@ -87,8 +87,7 @@ GPUI depends on `sluggrs` only and owns every GPU object with its wgpu 31.
   until trim, so callers sharing the legacy usage epoch retain their
   existing semantics. Explicit and standalone prepare use the same border
   planning and emission.
-- Until core-5, a resolved color entry exposes either COLRv0 layer entries
-  or a COLRv1 command span.
+- A resolved color entry exposes one command span for either COLR format.
 
 ## Supplements (decorations)
 
@@ -101,7 +100,7 @@ GPUI depends on `sluggrs` only and owns every GPU object with its wgpu 31.
   compaction.
 - A supplement survives compaction only if it was looked up for emission in
   the sealed frame. Restoring a fill does not restore its supplements.
-  The fill cold-cache charge includes its payload and relocation metadata.
+  The fill cold-cache charge counts its packed atlas payload.
 - The adapter owns border geometry and capacity policy: a per-frame pre-pass
   aggregates every use's (ppem, radius), compares to the built blob's actual
   guarantees, then emission always looks up the current descriptor. If a Ring
@@ -157,9 +156,9 @@ Per atlas (iced's main atlas and every group atlas alike), per frame:
   (separate limits for flat v0 programs and general v1); a program over
   limit is `NotVector`. The shader runs to the validated command end.
 - Semantic validation too: the encoder rejects (-> `NotVector`) any COLRv1
-  paint graph it cannot represent faithfully - clip boxes, nested or
-  multiple simultaneous clips (today it keeps one clip glyph and drops clip
-  boxes), unsupported composite modes, unsupported paint types. Before
+  paint graph it cannot represent faithfully - explicit glyph clips, clip
+  boxes unless every affected quantized outline is contained in the box
+  space, unsupported composite modes and unsupported paint types. Before
   publishing a blob it validates balanced push/pop, recognized opcodes and
   modes, and that every payload offset and span lies inside the blob.
 - Unit: `cmd_texels` is the encoded size of the whole command program in
@@ -246,7 +245,7 @@ depth f32, ppem f32, clip [f32;4]. ABI test kept.
 - Group 0 binding 0: the 48-byte `Params` uniform, vertex + fragment
   visibility. Screen size and scroll offset are at 0 and 8, flags at 16,
   enhanced contrast at 20, and gamma ratios at 32. Bit 0 controls
-  SMALL_SIZE_AA (color supersampling arrives with COLR unification), bit 1
+  SMALL_SIZE_AA for mono and color coverage, bit 1
   controls DECODE_PALETTE, and bit 2 enables GPUI contrast/gamma and
   replaces mono stem darkening while leaving supersampling under bit 0.
 - Group 1 binding 0: read-only storage buffer, vertex + fragment.
@@ -270,9 +269,11 @@ Worked in order, one implementer each, one green commit each. Remove an
 item's entry here once it lands; delete this document when the last lands
 (its settled contract having moved to `reference/` in core-6).
 
-- **core-5 COLR unification.** COLRv0 as command blobs, admission and
-  semantic validation, cmd_texels ABI, per-layer supersampling; snapshots
-  re-approved.
+- **core-5 snapshot approval.** Re-approve `emoji-colr` through the
+  snapshot receipt workflow. The reviewed output differs by 0.3% against
+  the 0.1% threshold. Publishing the renderer and its baseline together
+  requires brokkr to verify a source identity that excludes approval images.
+
 - **core-6 GPU contract and acceptance.** The contract and ABI written to
   `reference/`, the capability requirement, and the acceptance example
   below. Also a compile-time guarantee that `sluggrs::Atlas` is `Send`:

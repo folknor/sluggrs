@@ -1,10 +1,3 @@
-use sluggrs_iced::band::{self, CurveLocation, build_bands};
-use sluggrs_iced::outline::GlyphOutline;
-use sluggrs_iced::outline::{
-    CMD_DRAW_GRADIENT, CMD_DRAW_SOLID, ColorGlyphInfo, char_to_glyph_id, encode_colr_v1,
-    extract_color_info, extract_outline,
-};
-
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
 use winit::{
@@ -21,370 +14,9 @@ const RUNES: &[u8] = include_bytes!("fonts/EBH Runes.otf");
 const TWEMOJI_COLR: &[u8] = include_bytes!("fonts/TwemojiCOLRv0.ttf");
 const NOTO_COLRV1: &[u8] = include_bytes!("fonts/NotoColorEmoji-Regular.ttf");
 
-use sluggrs::{GlyphInstance, Params, UNBOUNDED_CLIP};
-
-/// Prepared glyph data ready for GPU upload.
-enum PreparedGlyph {
-    /// Standard monochrome or COLRv0 layer glyph.
-    Normal {
-        outline: GlyphOutline,
-        band_data: band::BandData,
-    },
-    /// Pre-built COLRv1 blob (pre-packed i32 values, 2 per texel).
-    RawBlob { data: Vec<i32> },
-}
-
-/// Quantize f32 em-space coordinate to i32 at 4 units/em.
-fn q(v: f32) -> i32 {
-    (v * 4.0).round() as i32
-}
-
-/// Pack two i16 values into a single i32 (low + high 16 bits).
-fn pack_i16_pair(a: i16, b: i16) -> i32 {
-    (a as u16 as u32 | ((b as u16 as u32) << 16)) as i32
-}
-
-fn encode_glyph_header(
-    bounds: [f32; 4],
-    band_transform: [f32; 4],
-    band_max_x: u32,
-    band_max_y: u32,
-) -> [i32; 10] {
-    [
-        bounds[0].to_bits() as i32,
-        bounds[1].to_bits() as i32,
-        bounds[2].to_bits() as i32,
-        bounds[3].to_bits() as i32,
-        band_transform[0].to_bits() as i32,
-        band_transform[1].to_bits() as i32,
-        band_transform[2].to_bits() as i32,
-        band_transform[3].to_bits() as i32,
-        pack_i16_pair(band_max_x as i16, band_max_y as i16),
-        0,
-    ]
-}
-
-/// Build unified glyph buffer from prepared glyphs.
-/// Each texel (4 i16-safe values) is packed into 2 i32 values.
-fn build_glyph_buffer(glyphs: &[PreparedGlyph]) -> Vec<i32> {
-    let mut buffer: Vec<i32> = Vec::new();
-
-    for glyph in glyphs {
-        match glyph {
-            PreparedGlyph::Normal { outline, band_data } => {
-                buffer.extend_from_slice(&encode_glyph_header(
-                    outline.bounds,
-                    band_data.band_transform,
-                    band_data.band_count_x - 1,
-                    band_data.band_count_y - 1,
-                ));
-                let mut curve_texels: Vec<[i32; 4]> = Vec::new();
-                for curve in &outline.curves {
-                    curve_texels.push([
-                        q(curve.p1[0]),
-                        q(curve.p1[1]),
-                        q(curve.p2[0]),
-                        q(curve.p2[1]),
-                    ]);
-                    curve_texels.push([q(curve.p3[0]), q(curve.p3[1]), 0, 0]);
-                }
-                // Pack band entries: 4 i16 values → 2 packed i32 values
-                for chunk in band_data.entries.chunks(4) {
-                    buffer.push(pack_i16_pair(chunk[0], chunk[1]));
-                    buffer.push(pack_i16_pair(chunk[2], chunk[3]));
-                }
-                // Pack curve texels
-                for v in &curve_texels {
-                    buffer.push(pack_i16_pair(v[0] as i16, v[1] as i16));
-                    buffer.push(pack_i16_pair(v[2] as i16, v[3] as i16));
-                }
-            }
-            PreparedGlyph::RawBlob { data } => {
-                // COLRv1 blobs: already pre-packed i32 values
-                buffer.extend_from_slice(data);
-            }
-        }
-    }
-
-    if buffer.is_empty() {
-        buffer.push(0);
-        buffer.push(0);
-    }
-
-    buffer
-}
-
-/// Prepare glyphs for a string of text with a given font.
-#[allow(clippy::too_many_arguments)]
-fn prepare_text(
-    font_data: &[u8],
-    text: &str,
-    font_size: f32,
-    start_x: f32,
-    start_y: f32,
-    color: [f32; 4],
-    weight: Option<f32>,
-    base_buffer_offset: u32,
-) -> (Vec<PreparedGlyph>, Vec<GlyphInstance>) {
-    let font = match skrifa::FontRef::new(font_data) {
-        Ok(f) => f,
-        Err(_) => {
-            // Try as font collection (index 0)
-            match skrifa::FontRef::from_index(font_data, 0) {
-                Ok(f) => f,
-                Err(e) => {
-                    log::error!("Failed to parse font: {e:?}");
-                    return (Vec::new(), Vec::new());
-                }
-            }
-        }
-    };
-
-    let units_per_em = {
-        use skrifa::raw::TableProvider;
-        font.head().expect("no head table").units_per_em() as f32
-    };
-    let scale = font_size / units_per_em;
-
-    let mut prepared: Vec<PreparedGlyph> = Vec::new();
-    let mut instances: Vec<GlyphInstance> = Vec::new();
-    let mut cursor_x = start_x;
-    let mut buffer_offset: u32 = base_buffer_offset;
-
-    let hmtx = {
-        use skrifa::raw::TableProvider;
-        font.hmtx().expect("no hmtx table")
-    };
-
-    for ch in text.chars() {
-        let glyph_id = match char_to_glyph_id(font_data, 0, ch) {
-            Some(id) => id,
-            None => continue,
-        };
-
-        let advance = hmtx
-            .h_metrics()
-            .get(glyph_id as usize)
-            .map(|m| m.advance.get() as f32)
-            .unwrap_or_else(|| {
-                hmtx.h_metrics()
-                    .last()
-                    .map(|m| m.advance.get() as f32)
-                    .unwrap_or(units_per_em * 0.5)
-            });
-
-        let wght_tag = skrifa::Tag::new(b"wght");
-        let location: Vec<skrifa::setting::VariationSetting> = weight
-            .map(|w| vec![skrifa::setting::VariationSetting::new(wght_tag, w)])
-            .unwrap_or_default();
-        // Helper: push one outline as a glyph instance + prepared data.
-        let push_outline = |outline: GlyphOutline,
-                            inst_color: [f32; 4],
-                            instances: &mut Vec<GlyphInstance>,
-                            prepared: &mut Vec<PreparedGlyph>,
-                            buffer_offset: &mut u32| {
-            let num_curves = outline.curves.len();
-            let curve_locations: Vec<CurveLocation> = (0..num_curves)
-                .map(|i| CurveLocation {
-                    offset: (i as u32) * 2,
-                })
-                .collect();
-            let band_count = (num_curves as u32).clamp(1, 16);
-            let band_data = build_bands(
-                &outline,
-                &curve_locations,
-                band_count,
-                band_count,
-                Vec::new(),
-                &mut sluggrs_iced::band::BandScratch::default(),
-            );
-            let [min_x, min_y, max_x, max_y] = outline.bounds;
-            let screen_x = cursor_x + min_x * scale;
-            let screen_y = start_y - max_y * scale;
-            let screen_w = (max_x - min_x) * scale;
-            let screen_h = (max_y - min_y) * scale;
-            let band_element_count = (band_data.entries.len() / 4) as u32;
-            let curve_element_count = (num_curves as u32) * 2;
-            instances.push(GlyphInstance {
-                screen_rect: [screen_x, screen_y, screen_w, screen_h],
-                color: inst_color,
-                glyph_offset: *buffer_offset,
-                cmd_texel_count: 0,
-                clip: UNBOUNDED_CLIP,
-                depth: 0.0,
-                ppem: font_size,
-            });
-            prepared.push(PreparedGlyph::Normal { outline, band_data });
-            *buffer_offset += 5 + band_element_count + curve_element_count;
-        };
-
-        if let Some(ColorGlyphInfo::V0Layers(layers)) =
-            extract_color_info(font_data, 0, glyph_id, &location)
-        {
-            for layer in &layers {
-                if let Some(outline) = extract_outline(font_data, 0, layer.glyph_id, &location) {
-                    let c = if layer.use_foreground {
-                        color
-                    } else {
-                        layer.color
-                    };
-                    push_outline(
-                        outline,
-                        c,
-                        &mut instances,
-                        &mut prepared,
-                        &mut buffer_offset,
-                    );
-                }
-            }
-        } else if let Some(mut v1_data) = encode_colr_v1(font_data, 0, glyph_id, &location) {
-            // COLRv1: build the full blob and emit a single instance.
-
-            // Build sub-glyph blobs (header + bands + curves)
-            struct SubBlob {
-                header: [i32; 6],            // 3 packed texels
-                band_entries: Vec<i32>,      // packed i16 pairs
-                curve_texels: Vec<[i32; 4]>, // intermediate; packed at blob time
-            }
-            let mut sub_blobs: Vec<SubBlob> = Vec::new();
-            let mut union_bounds = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
-
-            for sub in &v1_data.sub_glyphs {
-                let o = &sub.outline;
-                union_bounds[0] = union_bounds[0].min(o.bounds[0]);
-                union_bounds[1] = union_bounds[1].min(o.bounds[1]);
-                union_bounds[2] = union_bounds[2].max(o.bounds[2]);
-                union_bounds[3] = union_bounds[3].max(o.bounds[3]);
-
-                let num_curves = o.curves.len();
-                let mut curve_texels = Vec::new();
-                let mut curve_locs = Vec::new();
-                for (ci, curve) in o.curves.iter().enumerate() {
-                    let is_cont = ci > 0 && curve.p1 == o.curves[ci - 1].p3;
-                    if is_cont {
-                        let last: &mut [i32; 4] = curve_texels.last_mut().expect("cont");
-                        last[2] = q(curve.p2[0]);
-                        last[3] = q(curve.p2[1]);
-                    } else {
-                        curve_texels.push([
-                            q(curve.p1[0]),
-                            q(curve.p1[1]),
-                            q(curve.p2[0]),
-                            q(curve.p2[1]),
-                        ]);
-                    }
-                    curve_locs.push(CurveLocation {
-                        offset: curve_texels.len() as u32 - 1,
-                    });
-                    curve_texels.push([q(curve.p3[0]), q(curve.p3[1]), 0, 0]);
-                }
-
-                let bc = (num_curves as u32).clamp(1, 16);
-                let bd = build_bands(
-                    o,
-                    &curve_locs,
-                    bc,
-                    bc,
-                    Vec::new(),
-                    &mut band::BandScratch::default(),
-                );
-                let band_entries: Vec<i32> = bd
-                    .entries
-                    .chunks(4)
-                    .flat_map(|c| [pack_i16_pair(c[0], c[1]), pack_i16_pair(c[2], c[3])])
-                    .collect();
-
-                let bt = bd.band_transform;
-                // 3-texel header: band_max packed + band_transform raw
-                let header: [i32; 6] = [
-                    pack_i16_pair(bc.saturating_sub(1) as i16, bc.saturating_sub(1) as i16),
-                    0,
-                    f32::to_bits(bt[0]) as i32,
-                    f32::to_bits(bt[1]) as i32,
-                    f32::to_bits(bt[2]) as i32,
-                    f32::to_bits(bt[3]) as i32,
-                ];
-                sub_blobs.push(SubBlob {
-                    header,
-                    band_entries,
-                    curve_texels,
-                });
-            }
-
-            // Compute sub-glyph offsets (in packed texel units)
-            // Commands: 2 packed texels each
-            let cmd_texels = v1_data.commands.len() as u32 * 2;
-            let mut offset = cmd_texels;
-            for (i, blob) in sub_blobs.iter().enumerate() {
-                v1_data.sub_glyphs[i].blob_offset = offset;
-                // header(3) + band texels + curve texels
-                let band_texels = blob.band_entries.len() as u32 / 2;
-                offset += 3 + band_texels + blob.curve_texels.len() as u32;
-            }
-            let total_size = offset;
-
-            // Fixup command sub-glyph indices → offsets
-            for cmd in &mut v1_data.commands {
-                if cmd[0] == CMD_DRAW_SOLID || cmd[0] == CMD_DRAW_GRADIENT {
-                    let idx = cmd[1] as usize;
-                    if idx < v1_data.sub_glyphs.len() {
-                        cmd[1] = v1_data.sub_glyphs[idx].blob_offset as i32;
-                    }
-                }
-            }
-
-            // Build the pre-packed blob (flat i32 array, 2 i32 per packed texel)
-            let mut blob_data: Vec<i32> = Vec::new();
-            blob_data.extend_from_slice(&encode_glyph_header(union_bounds, [0.0; 4], 0, 0));
-            // Commands: raw i32 values (4 per command = 2 packed texels)
-            for cmd in &v1_data.commands {
-                blob_data.extend_from_slice(cmd);
-            }
-            for sb in &sub_blobs {
-                // Header: 6 i32 values = 3 packed texels
-                blob_data.extend_from_slice(&sb.header);
-                // Band entries: already packed (2 i32 per texel)
-                blob_data.extend_from_slice(&sb.band_entries);
-                // Curve texels: pack i32 quads → 2 i32 per texel
-                for v in &sb.curve_texels {
-                    blob_data.push(pack_i16_pair(v[0] as i16, v[1] as i16));
-                    blob_data.push(pack_i16_pair(v[2] as i16, v[3] as i16));
-                }
-            }
-
-            let [min_x, min_y, max_x, max_y] = union_bounds;
-            let screen_x = cursor_x + min_x * scale;
-            let screen_y = start_y - max_y * scale;
-            let screen_w = (max_x - min_x) * scale;
-            let screen_h = (max_y - min_y) * scale;
-
-            instances.push(GlyphInstance {
-                screen_rect: [screen_x, screen_y, screen_w, screen_h],
-                color,
-                glyph_offset: buffer_offset,
-                cmd_texel_count: cmd_texels,
-                clip: UNBOUNDED_CLIP,
-                depth: 0.0,
-                ppem: font_size,
-            });
-
-            prepared.push(PreparedGlyph::RawBlob { data: blob_data });
-            buffer_offset += 5 + total_size;
-        } else if let Some(outline) = extract_outline(font_data, 0, glyph_id, &location) {
-            push_outline(
-                outline,
-                color,
-                &mut instances,
-                &mut prepared,
-                &mut buffer_offset,
-            );
-        }
-
-        cursor_x += advance * scale;
-    }
-
-    (prepared, instances)
-}
+use sluggrs::{
+    Atlas, FontKey, GlyphInstance, OutlineKey, Params, UNBOUNDED_CLIP, VariationKey, glyph_instance,
+};
 
 struct App {
     state: Option<RenderState>,
@@ -657,12 +289,16 @@ async fn init_render_state(window: Arc<Window>) -> RenderState {
     let green = [0.5, 0.9, 0.5, 1.0];
     let pink = [0.95, 0.5, 0.65, 1.0];
 
-    let mut all_prepared: Vec<PreparedGlyph> = Vec::new();
-    let mut all_instances: Vec<GlyphInstance> = Vec::new();
+    let limits = device.limits();
+    let mut atlas: Atlas = Atlas::new(
+        limits
+            .max_buffer_size
+            .min(limits.max_storage_buffer_binding_size),
+    );
+    atlas.begin_frame();
+    let mut fonts = std::collections::HashMap::new();
+    let mut all_instances = Vec::new();
 
-    let mut buffer_offset: u32 = 0;
-
-    // add_line takes logical sizes/positions and scales to physical pixels
     let mut add_line = |font_data: &[u8],
                         text: &str,
                         size: f32,
@@ -670,31 +306,44 @@ async fn init_render_state(window: Arc<Window>) -> RenderState {
                         y: f32,
                         color: [f32; 4],
                         weight: Option<f32>| {
-        let (prepared, instances) = prepare_text(
-            font_data,
-            text,
-            size * sf,
-            x * sf,
-            y * sf,
-            color,
-            weight,
-            buffer_offset,
-        );
-        for g in &prepared {
-            match g {
-                PreparedGlyph::Normal { outline, band_data } => {
-                    let band_elements = (band_data.entries.len() / 4) as u32;
-                    let curve_elements = (outline.curves.len() as u32) * 2;
-                    buffer_offset += 5 + band_elements + curve_elements;
-                }
-                PreparedGlyph::RawBlob { data } => {
-                    // data.len() is in i32 units, buffer_offset is in texels (2 i32 each)
-                    buffer_offset += data.len() as u32 / 2;
-                }
+        use skrifa::MetadataProvider;
+        let font = skrifa::FontRef::from_index(font_data, 0).expect("demo font");
+        let identity = (font_data.as_ptr(), font_data.len());
+        let next = FontKey(fonts.len() as u64);
+        let key = *fonts.entry(identity).or_insert_with(|| {
+            atlas
+                .register_font(next, Arc::new(font_data.to_vec()), 0)
+                .expect("register demo font");
+            next
+        });
+        let tag = skrifa::Tag::new(b"wght");
+        let variation = weight.map_or_else(VariationKey::default, |weight| {
+            VariationKey::new(&[(tag, weight)]).expect("demo weight")
+        });
+        let size = size * sf;
+        let settings = weight.map(|weight| (tag, weight));
+        let location = font.axes().location(settings);
+        let metrics = font.glyph_metrics(skrifa::instance::Size::new(size), &location);
+        let cmap = font.charmap();
+        let mut x = x * sf;
+        for ch in text.chars() {
+            let Some(glyph) = cmap.map(ch) else { continue };
+            let Some(outline) = OutlineKey::new(key, glyph.to_u32(), variation.clone(), false)
+            else {
+                continue;
+            };
+            if let Some(instance) = glyph_instance(
+                &atlas.resolve(&outline),
+                [x, y * sf],
+                size,
+                color,
+                UNBOUNDED_CLIP,
+                0.0,
+            ) {
+                all_instances.push(instance);
             }
+            x += metrics.advance_width(glyph).unwrap_or(size * 0.5);
         }
-        all_prepared.extend(prepared);
-        all_instances.extend(instances);
     };
 
     let left = 40.0;
@@ -1059,23 +708,17 @@ async fn init_render_state(window: Arc<Window>) -> RenderState {
         Some(700.0),
     );
 
-    log::info!(
-        "Prepared {} glyphs, {} instances across all lines",
-        all_prepared.len(),
-        all_instances.len()
-    );
-
-    // Build unified glyph buffer
-    let glyph_buffer_data = build_glyph_buffer(&all_prepared);
-    log::info!(
-        "Glyph buffer: {} i32 elements ({} bytes)",
-        glyph_buffer_data.len(),
-        glyph_buffer_data.len() * 4
-    );
+    let sealed = atlas.seal();
+    let glyph_buffer_data = sealed.image;
+    let glyph_buffer_data = if glyph_buffer_data.is_empty() {
+        &[0; 8]
+    } else {
+        glyph_buffer_data
+    };
 
     let glyph_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("glyph buffer"),
-        contents: bytemuck::cast_slice(&glyph_buffer_data),
+        contents: glyph_buffer_data,
         usage: wgpu::BufferUsages::STORAGE,
     });
 
@@ -1151,7 +794,7 @@ async fn init_render_state(window: Arc<Window>) -> RenderState {
             screen_rect: [0.0; 4],
             color: [0.0; 4],
             glyph_offset: 0,
-            cmd_texel_count: 0,
+            cmd_texels: 0,
             clip: UNBOUNDED_CLIP,
             depth: 0.0,
             ppem: 0.0,

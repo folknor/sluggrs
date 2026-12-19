@@ -335,202 +335,67 @@ pub fn char_to_glyph_id(font_data: &[u8], face_index: u32, ch: char) -> Option<u
     Some(glyph_id.to_u32() as u16)
 }
 
-/// A single layer of a COLRv0 color glyph.
-#[derive(Debug, Clone)]
-pub struct ColorLayer {
-    /// Sub-glyph ID to extract the outline from.
-    pub glyph_id: u16,
-    /// RGBA color for this layer. If `use_foreground` is true, this is zeroed
-    /// and the caller should substitute the text's foreground color.
-    pub color: [f32; 4],
-    /// True if palette_index was 0xFFFF (foreground color sentinel).
-    pub use_foreground: bool,
-}
-
-/// Result of COLR table inspection for a glyph.
-pub enum ColorGlyphInfo {
-    /// COLRv0: flat solid-color layers, back-to-front.
-    V0Layers(Vec<ColorLayer>),
-    /// COLRv1: command sequence + sub-glyph outlines for GPU interpreter.
-    V1(ColorV1Data),
-}
-
-/// Encoded COLRv1 glyph data ready for GPU upload.
-pub struct ColorV1Data {
-    /// Command sequence (vec4<i32> texels).
+/// Color bytecode with draw operands indexing the accompanying outlines.
+pub(crate) struct ColorProgram {
     pub commands: Vec<[i32; 4]>,
-    /// Sub-glyph outlines with their band data, in order of first reference.
-    pub sub_glyphs: Vec<ColorV1SubGlyph>,
-    /// Number of commands the shader needs to iterate.
-    pub cmd_count: u32,
+    pub outlines: Vec<GlyphOutline>,
+    pub flat: bool,
 }
 
-/// A single sub-glyph within a COLRv1 command sequence.
-pub struct ColorV1SubGlyph {
-    pub outline: GlyphOutline,
-    /// Command-payload-relative texel offset to this sub-glyph's header
-    /// (set during upload). Relative to the first command texel, which sits
-    /// after the universal glyph header - do not add the header width here.
-    pub blob_offset: u32,
-}
+pub(crate) const CMD_PUSH_GROUP: i32 = 1;
+pub(crate) const CMD_DRAW_SOLID: i32 = 2;
+pub(crate) const CMD_DRAW_GRADIENT: i32 = 3;
+pub(crate) const CMD_POP_GROUP: i32 = 4;
 
-// Command opcodes for the shader interpreter.
-pub const CMD_PUSH_GROUP: i32 = 1;
-pub const CMD_DRAW_SOLID: i32 = 2;
-pub const CMD_DRAW_GRADIENT: i32 = 3;
-pub const CMD_POP_GROUP: i32 = 4;
-
-/// Check whether a glyph has COLR color data. Returns the color info if so.
-///
-/// `location`: variable font axis settings (e.g. weight).
-pub fn extract_color_info(
+pub(crate) fn encode_color(
     font_data: &[u8],
     face_index: u32,
     glyph_id: u16,
     location: &[skrifa::setting::VariationSetting],
-) -> Option<ColorGlyphInfo> {
-    let font = skrifa::FontRef::from_index(font_data, face_index).ok()?;
-    let color_glyphs = font.color_glyphs();
-    let color_glyph = color_glyphs.get(skrifa::GlyphId::new(glyph_id as u32))?;
-
-    match color_glyph.format() {
-        ColorGlyphFormat::ColrV1 => {
-            encode_colr_v1(font_data, face_index, glyph_id, location).map(ColorGlyphInfo::V1)
-        }
-        ColorGlyphFormat::ColrV0 => {
-            let palettes = font.color_palettes();
-            let palette = palettes.get(0);
-            let palette_colors = palette.as_ref().map(skrifa::color::ColorPalette::colors);
-
-            let mut collector = ColrV0Collector {
-                layers: Vec::new(),
-                palette_colors,
-            };
-
-            let axes = font.axes();
-            let loc = axes.location(location);
-            if color_glyph.paint(&loc, &mut collector).is_err() {
-                return None;
-            }
-
-            if collector.layers.is_empty() {
-                return None;
-            }
-
-            Some(ColorGlyphInfo::V0Layers(collector.layers))
-        }
-    }
-}
-
-/// Minimal ColorPainter that collects COLRv0 layers (solid-color fill_glyph calls).
-struct ColrV0Collector<'a> {
-    layers: Vec<ColorLayer>,
-    palette_colors: Option<&'a [skrifa::color::Color]>,
-}
-
-impl ColorPainter for ColrV0Collector<'_> {
-    fn push_transform(&mut self, _transform: Transform) {}
-    fn pop_transform(&mut self) {}
-    fn push_clip_glyph(&mut self, _glyph_id: skrifa::GlyphId) {}
-    fn push_clip_box(&mut self, _clip_box: skrifa::metrics::BoundingBox) {}
-    fn pop_clip(&mut self) {}
-    fn push_layer(&mut self, _composite_mode: CompositeMode) {}
-    fn pop_layer(&mut self) {}
-
-    fn fill(&mut self, _brush: Brush<'_>) {
-        // COLRv0 should only use fill_glyph, not bare fill.
-    }
-
-    fn fill_glyph(
-        &mut self,
-        glyph_id: skrifa::GlyphId,
-        _brush_transform: Option<Transform>,
-        brush: Brush<'_>,
-    ) {
-        let Brush::Solid {
-            palette_index,
-            alpha,
-        } = brush
-        else {
-            return; // COLRv0 only has solid fills
-        };
-
-        let use_foreground = palette_index == 0xFFFF;
-        let color = if use_foreground {
-            [0.0; 4]
-        } else if let Some(colors) = self.palette_colors {
-            if let Some(c) = colors.get(palette_index as usize) {
-                [
-                    c.red as f32 / 255.0 * alpha,
-                    c.green as f32 / 255.0 * alpha,
-                    c.blue as f32 / 255.0 * alpha,
-                    c.alpha as f32 / 255.0 * alpha,
-                ]
-            } else {
-                [0.0, 0.0, 0.0, alpha]
-            }
-        } else {
-            [0.0, 0.0, 0.0, alpha]
-        };
-
-        self.layers.push(ColorLayer {
-            glyph_id: glyph_id.to_u32() as u16,
-            color,
-            use_foreground,
-        });
-    }
-}
-
-/// Encode a COLRv1 color glyph into a command sequence for the GPU shader.
-///
-/// Walks the paint tree via skrifa's ColorPainter, applying transforms to
-/// bezier control points on the CPU. Emits a linear command stream that the
-/// fragment shader interprets with a small color stack.
-pub fn encode_colr_v1(
-    font_data: &[u8],
-    face_index: u32,
-    glyph_id: u16,
-    location: &[skrifa::setting::VariationSetting],
-) -> Option<ColorV1Data> {
-    let font = skrifa::FontRef::from_index(font_data, face_index).ok()?;
-    let color_glyphs = font.color_glyphs();
-    let color_glyph = color_glyphs.get_with_format(
-        skrifa::GlyphId::new(glyph_id as u32),
-        ColorGlyphFormat::ColrV1,
-    )?;
-
+    italic: bool,
+) -> Result<Option<ColorProgram>, ()> {
+    let font = skrifa::FontRef::from_index(font_data, face_index).map_err(|_| ())?;
+    let Some(glyph) = font
+        .color_glyphs()
+        .get(skrifa::GlyphId::new(u32::from(glyph_id)))
+    else {
+        return Ok(None);
+    };
+    let flat = matches!(glyph.format(), ColorGlyphFormat::ColrV0);
     let palettes = font.color_palettes();
     let palette = palettes.get(0);
-    let palette_colors = palette.as_ref().map(skrifa::color::ColorPalette::colors);
-
+    let mut root = AffineTransform::identity();
+    if italic {
+        root.xy = crate::prepare::ITALIC_SHEAR;
+    }
     let mut encoder = CommandEncoder {
         font_data,
         face_index,
         location,
-        palette_colors,
+        palette_colors: palette.as_ref().map(skrifa::color::ColorPalette::colors),
         commands: Vec::new(),
-        sub_glyphs: Vec::new(),
-        transform_stack: vec![AffineTransform::identity()],
-        clip_glyph: None,
+        outlines: Vec::new(),
+        transform_stack: vec![root],
+        clips: Vec::new(),
         composite_mode_stack: Vec::new(),
+        flat,
+        rejected: false,
     };
-
-    let axes = font.axes();
-    let loc = axes.location(location);
-    if color_glyph.paint(&loc, &mut encoder).is_err() {
-        return None;
+    glyph
+        .paint(&font.axes().location(location), &mut encoder)
+        .map_err(|_| ())?;
+    if encoder.rejected || encoder.outlines.is_empty() || !encoder.clips.is_empty() {
+        return Err(());
     }
-
-    if encoder.commands.is_empty() {
-        return None;
-    }
-
-    let cmd_count = encoder.commands.len() as u32;
-    Some(ColorV1Data {
+    Ok(Some(ColorProgram {
         commands: encoder.commands,
-        sub_glyphs: encoder.sub_glyphs,
-        cmd_count,
-    })
+        outlines: encoder.outlines,
+        flat,
+    }))
+}
+
+pub(crate) fn supported_mode(mode: i32) -> bool {
+    matches!(mode, 0..=13 | 23)
 }
 
 /// 2D affine transform: [xx, yx, xy, yy, dx, dy]
@@ -627,9 +492,11 @@ struct CommandEncoder<'a> {
     location: &'a [skrifa::setting::VariationSetting],
     palette_colors: Option<&'a [skrifa::color::Color]>,
     commands: Vec<[i32; 4]>,
-    sub_glyphs: Vec<ColorV1SubGlyph>,
+    outlines: Vec<GlyphOutline>,
     transform_stack: Vec<AffineTransform>,
-    clip_glyph: Option<skrifa::GlyphId>,
+    clips: Vec<(AffineTransform, skrifa::metrics::BoundingBox)>,
+    flat: bool,
+    rejected: bool,
     composite_mode_stack: Vec<i32>,
 }
 
@@ -668,16 +535,6 @@ impl<'a> CommandEncoder<'a> {
         }
 
         Some(outline)
-    }
-
-    /// Add a sub-glyph and return its index (offset will be set during upload).
-    fn add_sub_glyph(&mut self, outline: GlyphOutline) -> u32 {
-        let idx = self.sub_glyphs.len() as u32;
-        self.sub_glyphs.push(ColorV1SubGlyph {
-            outline,
-            blob_offset: 0,
-        });
-        idx
     }
 
     fn resolve_color(&self, palette_index: u16, alpha: f32) -> [i32; 2] {
@@ -721,17 +578,28 @@ impl<'a> CommandEncoder<'a> {
         } else {
             current
         };
-        let inv = full_transform
-            .invert()
-            .unwrap_or_else(AffineTransform::identity);
+        let Some(inv) = full_transform.invert() else {
+            self.rejected = true;
+            return;
+        };
+        let components = [inv.xx, inv.xy, inv.yx, inv.yy, inv.dx, inv.dy];
+        if components.iter().any(|v| !v.is_finite()) {
+            self.rejected = true;
+            return;
+        }
 
         match brush {
             Brush::LinearGradient {
                 p0,
                 p1,
                 color_stops,
-                extend: _,
+                extend,
             } => {
+                if *extend != skrifa::color::Extend::Pad || !(1..=16).contains(&color_stops.len()) {
+                    self.rejected = true;
+                    return;
+                }
+
                 // Command header
                 self.commands.push([
                     CMD_DRAW_GRADIENT,
@@ -739,15 +607,15 @@ impl<'a> CommandEncoder<'a> {
                     0,
                     color_stops.len() as i32,
                 ]);
-                // Inverse transform (2 texels, 6 fixed-point values)
-                let [ixx_i, ixx_f] = pack_fixed(inv.xx);
-                let [ixy_i, ixy_f] = pack_fixed(inv.xy);
+                // Inverse transform (three quads of raw f32 bits).
+                let [ixx_i, ixx_f] = [inv.xx.to_bits() as i32, 0];
+                let [ixy_i, ixy_f] = [inv.xy.to_bits() as i32, 0];
                 self.commands.push([ixx_i, ixx_f, ixy_i, ixy_f]);
-                let [iyx_i, iyx_f] = pack_fixed(inv.yx);
-                let [iyy_i, iyy_f] = pack_fixed(inv.yy);
+                let [iyx_i, iyx_f] = [inv.yx.to_bits() as i32, 0];
+                let [iyy_i, iyy_f] = [inv.yy.to_bits() as i32, 0];
                 self.commands.push([iyx_i, iyx_f, iyy_i, iyy_f]);
-                let [idx_i, idx_f] = pack_fixed(inv.dx);
-                let [idy_i, idy_f] = pack_fixed(inv.dy);
+                let [idx_i, idx_f] = [inv.dx.to_bits() as i32, 0];
+                let [idy_i, idy_f] = [inv.dy.to_bits() as i32, 0];
                 self.commands.push([idx_i, idx_f, idy_i, idy_f]);
                 // Gradient params: p0, p1 as fixed-point
                 let [p0x_i, p0x_f] = pack_fixed(p0.x);
@@ -769,8 +637,13 @@ impl<'a> CommandEncoder<'a> {
                 c1,
                 r1,
                 color_stops,
-                extend: _,
+                extend,
             } => {
+                if *extend != skrifa::color::Extend::Pad || !(1..=16).contains(&color_stops.len()) {
+                    self.rejected = true;
+                    return;
+                }
+
                 self.commands.push([
                     CMD_DRAW_GRADIENT,
                     sub_glyph_idx as i32,
@@ -778,14 +651,14 @@ impl<'a> CommandEncoder<'a> {
                     color_stops.len() as i32,
                 ]);
                 // Inverse transform (3 texels)
-                let [ixx_i, ixx_f] = pack_fixed(inv.xx);
-                let [ixy_i, ixy_f] = pack_fixed(inv.xy);
+                let [ixx_i, ixx_f] = [inv.xx.to_bits() as i32, 0];
+                let [ixy_i, ixy_f] = [inv.xy.to_bits() as i32, 0];
                 self.commands.push([ixx_i, ixx_f, ixy_i, ixy_f]);
-                let [iyx_i, iyx_f] = pack_fixed(inv.yx);
-                let [iyy_i, iyy_f] = pack_fixed(inv.yy);
+                let [iyx_i, iyx_f] = [inv.yx.to_bits() as i32, 0];
+                let [iyy_i, iyy_f] = [inv.yy.to_bits() as i32, 0];
                 self.commands.push([iyx_i, iyx_f, iyy_i, iyy_f]);
-                let [idx_i, idx_f] = pack_fixed(inv.dx);
-                let [idy_i, idy_f] = pack_fixed(inv.dy);
+                let [idx_i, idx_f] = [inv.dx.to_bits() as i32, 0];
+                let [idy_i, idy_f] = [inv.dy.to_bits() as i32, 0];
                 self.commands.push([idx_i, idx_f, idy_i, idy_f]);
                 // Radial params: c0, r0, c1, r1
                 let [c0x_i, c0x_f] = pack_fixed(c0.x);
@@ -809,8 +682,13 @@ impl<'a> CommandEncoder<'a> {
                 start_angle,
                 end_angle,
                 color_stops,
-                extend: _,
+                extend,
             } => {
+                if *extend != skrifa::color::Extend::Pad || !(1..=16).contains(&color_stops.len()) {
+                    self.rejected = true;
+                    return;
+                }
+
                 self.commands.push([
                     CMD_DRAW_GRADIENT,
                     sub_glyph_idx as i32,
@@ -818,14 +696,14 @@ impl<'a> CommandEncoder<'a> {
                     color_stops.len() as i32,
                 ]);
                 // Inverse transform (3 texels)
-                let [ixx_i, ixx_f] = pack_fixed(inv.xx);
-                let [ixy_i, ixy_f] = pack_fixed(inv.xy);
+                let [ixx_i, ixx_f] = [inv.xx.to_bits() as i32, 0];
+                let [ixy_i, ixy_f] = [inv.xy.to_bits() as i32, 0];
                 self.commands.push([ixx_i, ixx_f, ixy_i, ixy_f]);
-                let [iyx_i, iyx_f] = pack_fixed(inv.yx);
-                let [iyy_i, iyy_f] = pack_fixed(inv.yy);
+                let [iyx_i, iyx_f] = [inv.yx.to_bits() as i32, 0];
+                let [iyy_i, iyy_f] = [inv.yy.to_bits() as i32, 0];
                 self.commands.push([iyx_i, iyx_f, iyy_i, iyy_f]);
-                let [idx_i, idx_f] = pack_fixed(inv.dx);
-                let [idy_i, idy_f] = pack_fixed(inv.dy);
+                let [idx_i, idx_f] = [inv.dx.to_bits() as i32, 0];
+                let [idy_i, idy_f] = [inv.dy.to_bits() as i32, 0];
                 self.commands.push([idx_i, idx_f, idy_i, idy_f]);
                 // Sweep params: center, start_angle, end_angle
                 let [cx_i, cx_f] = pack_fixed(c0.x);
@@ -866,44 +744,26 @@ impl ColorPainter for CommandEncoder<'_> {
         }
     }
 
-    fn push_clip_glyph(&mut self, glyph_id: skrifa::GlyphId) {
-        self.clip_glyph = Some(glyph_id);
+    fn push_clip_glyph(&mut self, _glyph_id: skrifa::GlyphId) {
+        self.rejected = true;
     }
 
-    fn push_clip_box(&mut self, _clip_box: skrifa::metrics::BoundingBox) {
-        // COLRv1 clip boxes are just optimization hints - we don't need them
-        // for correctness since the glyph coverage handles clipping.
+    fn push_clip_box(&mut self, bounds: skrifa::metrics::BoundingBox) {
+        if let Some(inverse) = self.current_transform().invert() {
+            self.clips.push((inverse, bounds));
+        } else {
+            self.rejected = true;
+        }
     }
 
     fn pop_clip(&mut self) {
-        self.clip_glyph = None;
+        if self.clips.pop().is_none() {
+            self.rejected = true;
+        }
     }
 
-    fn fill(&mut self, brush: Brush<'_>) {
-        // fill() is called after push_clip_glyph(). The clip glyph IS the shape.
-        let clip_glyph = match self.clip_glyph {
-            Some(g) => g,
-            None => return,
-        };
-
-        let outline = match self.extract_transformed_outline(clip_glyph) {
-            Some(o) => o,
-            None => return,
-        };
-        let sub_idx = self.add_sub_glyph(outline);
-
-        match &brush {
-            Brush::Solid {
-                palette_index,
-                alpha,
-            } => {
-                let color = self.resolve_color(*palette_index, *alpha);
-                self.emit_draw_solid(sub_idx, color);
-            }
-            _ => {
-                self.emit_draw_gradient(sub_idx, &brush, None);
-            }
-        }
+    fn fill(&mut self, _brush: Brush<'_>) {
+        self.rejected = true;
     }
 
     fn fill_glyph(
@@ -912,45 +772,93 @@ impl ColorPainter for CommandEncoder<'_> {
         brush_transform: Option<Transform>,
         brush: Brush<'_>,
     ) {
-        let outline = match self.extract_transformed_outline(glyph_id) {
-            Some(o) => o,
-            None => return,
+        if self.rejected {
+            return;
+        }
+        let Some(outline) = self.extract_transformed_outline(glyph_id) else {
+            self.rejected = !self.flat;
+            return;
         };
-        let sub_idx = self.add_sub_glyph(outline);
+        if self.outlines.len() >= if self.flat { 256 } else { 64 }
+            || self
+                .clips
+                .iter()
+                .any(|(inverse, bounds)| !inside_clip(&outline, inverse, bounds))
+        {
+            self.rejected = true;
+            return;
+        }
 
-        match &brush {
-            Brush::Solid {
-                palette_index,
-                alpha,
-            } => {
-                let color = self.resolve_color(*palette_index, *alpha);
-                self.emit_draw_solid(sub_idx, color);
-            }
-            _ => {
-                let bt = brush_transform.map(|t| {
-                    self.current_transform()
-                        .then(&AffineTransform::from_skrifa(&t))
-                });
-                self.emit_draw_gradient(sub_idx, &brush, bt.as_ref());
-            }
+        let index = self.outlines.len() as u32;
+        self.outlines.push(outline);
+        let transform = brush_transform.as_ref().map(AffineTransform::from_skrifa);
+        if let Brush::Solid {
+            palette_index,
+            alpha,
+        } = brush
+        {
+            self.emit_draw_solid(index, self.resolve_color(palette_index, alpha));
+        } else {
+            self.emit_draw_gradient(index, &brush, transform.as_ref());
         }
     }
 
     fn push_layer(&mut self, composite_mode: CompositeMode) {
+        if self.rejected
+            || self.composite_mode_stack.len() >= 7
+            || !supported_mode(composite_mode as i32)
+        {
+            self.rejected = true;
+            return;
+        }
         self.commands.push([CMD_PUSH_GROUP, 0, 0, 0]);
         self.composite_mode_stack.push(composite_mode as i32);
     }
 
     fn pop_layer(&mut self) {
-        let mode = self.composite_mode_stack.pop().unwrap_or(3); // default SourceOver
-        self.commands.push([CMD_POP_GROUP, mode, 0, 0]);
+        if let Some(mode) = self.composite_mode_stack.pop() {
+            self.commands.push([CMD_POP_GROUP, mode, 0, 0]);
+        } else {
+            self.rejected = true;
+        }
     }
 
     fn pop_layer_with_mode(&mut self, composite_mode: CompositeMode) {
-        self.composite_mode_stack.pop(); // discard stored mode
-        self.commands
-            .push([CMD_POP_GROUP, composite_mode as i32, 0, 0]);
+        if self.composite_mode_stack.pop().is_some() && supported_mode(composite_mode as i32) {
+            self.commands
+                .push([CMD_POP_GROUP, composite_mode as i32, 0, 0]);
+        } else {
+            self.rejected = true;
+        }
     }
+}
+
+/// A containing clip is redundant. Use quadratic extrema in the space
+/// where the clip was pushed, after the same quantization used for upload.
+fn inside_clip(
+    outline: &GlyphOutline,
+    inverse: &AffineTransform,
+    bounds: &skrifa::metrics::BoundingBox,
+) -> bool {
+    outline.curves.iter().all(|curve| {
+        let [a, b, c] = [curve.p1, curve.p2, curve.p3].map(|p| {
+            inverse.transform_point((p[0] * 4.0).round() * 0.25, (p[1] * 4.0).round() * 0.25)
+        });
+        [(bounds.x_min, bounds.x_max), (bounds.y_min, bounds.y_max)]
+            .into_iter()
+            .enumerate()
+            .all(|(axis, (min, max))| {
+                let [a, b, c] = [a[axis], b[axis], c[axis]].map(f64::from);
+                let inside = |v| v >= f64::from(min) && v <= f64::from(max);
+                let t = (a - b) / (a - 2.0 * b + c);
+                inside(a)
+                    && inside(c)
+                    && (!(0.0 < t && t < 1.0)
+                        || inside(
+                            (1.0 - t) * ((1.0 - t) * a + t * b) + t * ((1.0 - t) * b + t * c),
+                        ))
+            })
+    })
 }
 
 #[cfg(test)]

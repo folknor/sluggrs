@@ -146,7 +146,7 @@ pub fn render_coverage(
             screen_rect: [0.0, 0.0, 1.0, 1.0],
             color: [1.0; 4],
             glyph_offset: 0,
-            cmd_texel_count: 0,
+            cmd_texels: 0,
             clip: sluggrs::UNBOUNDED_CLIP,
             depth: 0.0,
             ppem: 200.0,

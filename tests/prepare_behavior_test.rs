@@ -426,7 +426,7 @@ fn assert_instances_equal(
         assert_eq!(actual.screen_rect, expected.screen_rect);
         assert_eq!(actual.color, expected.color);
         assert_eq!(actual.glyph_offset, expected.glyph_offset);
-        assert_eq!(actual.cmd_texel_count, expected.cmd_texel_count);
+        assert_eq!(actual.cmd_texels, expected.cmd_texels);
         assert_eq!(actual.depth, expected.depth);
         assert_eq!(actual.ppem, expected.ppem);
     }
@@ -600,7 +600,7 @@ fn assert_instances_shifted(
         assert_eq!(actual.screen_rect[3], expected.screen_rect[3]);
         assert_eq!(actual.color, expected.color);
         assert_eq!(actual.glyph_offset, expected.glyph_offset);
-        assert_eq!(actual.cmd_texel_count, expected.cmd_texel_count);
+        assert_eq!(actual.cmd_texels, expected.cmd_texels);
         assert_eq!(actual.depth, expected.depth);
         assert_eq!(actual.ppem, expected.ppem);
     }

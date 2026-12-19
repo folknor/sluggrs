@@ -56,8 +56,7 @@ struct CachedTextArea {
     /// decoration without its text changing.
     ///
     /// A Ring draw supplies the fill for exactly these, so they are withheld
-    /// from the normal pipeline - and the ones NOT covered (COLRv0 layers,
-    /// COLRv1) must keep their position relative to them.
+    /// from the normal pipeline - and the ones NOT covered (color glyphs) must keep their position relative to them.
     decorated: Vec<bool>,
     atlas_generation: u64,
     instances: Vec<GlyphInstance>,
@@ -418,8 +417,7 @@ fn widest_spread(decorations: &[PhysicalDecoration]) -> Option<f32> {
 }
 
 /// Find the border-eligible glyph key behind an emitted instance, with its
-/// units-per-em. Monochrome vector glyphs only: COLRv0 layers flatten into
-/// ordinary-looking instances, so eligibility is checked on the entry.
+/// units-per-em. Only monochrome vector glyphs have border descriptors.
 fn bordered_key_for(
     atlas: &TextAtlas,
     distinct_keys: &[GlyphKey],
@@ -429,7 +427,6 @@ fn bordered_key_for(
         atlas.glyph(key).and_then(|entry| {
             (!entry.is_non_vector()
                 && !entry.is_color_vector()
-                && !entry.is_color_v1_vector()
                 && entry.glyph_offset == glyph_offset)
                 .then_some((*key, entry.units_per_em))
         })
@@ -1033,15 +1030,15 @@ impl TextRenderer {
                             continue;
                         }
 
-                        if entry.is_color_v1_vector() {
-                            if let Some(v1_entry) = atlas.color_v1_glyph(&wi.key) {
+                        if entry.is_color_vector() {
+                            if let Some(color_entry) = atlas.color_glyph(&wi.key) {
                                 let scale =
-                                    glyph.font_size * text_area.scale / v1_entry.units_per_em;
+                                    glyph.font_size * text_area.scale / color_entry.units_per_em;
                                 let glyph_x =
                                     text_area.left + (glyph.x + glyph.x_offset) * text_area.scale;
                                 let glyph_y =
                                     text_area.top + (wi.line_y + glyph.y_offset) * text_area.scale;
-                                let [min_x, min_y, max_x, max_y] = v1_entry.bounds;
+                                let [min_x, min_y, max_x, max_y] = color_entry.bounds;
                                 let screen_x = glyph_x + min_x * scale;
                                 let screen_y = glyph_y - max_y * scale;
                                 let screen_w = (max_x - min_x) * scale;
@@ -1060,76 +1057,16 @@ impl TextRenderer {
                                             Some(c) => atlas.paint(color_to_f32(c)),
                                             None => area.default_color,
                                         },
-                                        glyph_offset: v1_entry.glyph_offset,
-                                        cmd_texel_count: v1_entry.cmd_texel_count,
+                                        glyph_offset: color_entry.glyph_offset,
+                                        cmd_texels: color_entry.cmd_texels,
                                         clip: sluggrs::UNBOUNDED_CLIP,
                                         depth: metadata_to_depth(glyph.metadata),
                                         ppem: glyph.font_size * text_area.scale,
                                     });
-                                    // COLRv1 is never decorated.
+                                    // Color glyphs are never decorated.
                                     area_decorated.push(false);
                                 } else {
                                     complete = false;
-                                }
-                            } else {
-                                complete = false;
-                            }
-                            continue;
-                        }
-
-                        if entry.is_color_vector() {
-                            if let Some(color_entry) = atlas.color_glyph(&wi.key) {
-                                let foreground_color = match glyph.color_opt {
-                                    Some(c) => atlas.paint(color_to_f32(c)),
-                                    None => area.default_color,
-                                };
-                                let scale =
-                                    glyph.font_size * text_area.scale / color_entry.units_per_em;
-                                let glyph_x =
-                                    text_area.left + (glyph.x + glyph.x_offset) * text_area.scale;
-                                let glyph_y =
-                                    text_area.top + (wi.line_y + glyph.y_offset) * text_area.scale;
-                                let depth = metadata_to_depth(glyph.metadata);
-                                let ppem = glyph.font_size * text_area.scale;
-
-                                for layer in &color_entry.layers {
-                                    if layer.entry.is_non_vector() {
-                                        continue;
-                                    }
-                                    let [min_x, min_y, max_x, max_y] = layer.entry.bounds;
-                                    let screen_x = glyph_x + min_x * scale;
-                                    let screen_y = glyph_y - max_y * scale;
-                                    let screen_w = (max_x - min_x) * scale;
-                                    let screen_h = (max_y - min_y) * scale;
-
-                                    let screen_rect = [screen_x, screen_y, screen_w, screen_h];
-                                    if !vector_rect_visible(
-                                        screen_rect,
-                                        scroll,
-                                        bounds,
-                                        DecorationExtents::default(),
-                                    ) {
-                                        complete = false;
-                                        continue;
-                                    }
-
-                                    let color = if layer.use_foreground {
-                                        foreground_color
-                                    } else {
-                                        atlas.paint(layer.color)
-                                    };
-
-                                    area_instances.push(GlyphInstance {
-                                        screen_rect,
-                                        color,
-                                        glyph_offset: layer.entry.glyph_offset,
-                                        cmd_texel_count: 0,
-                                        clip: sluggrs::UNBOUNDED_CLIP,
-                                        depth,
-                                        ppem,
-                                    });
-                                    // COLRv0 layers are never decorated.
-                                    area_decorated.push(false);
                                 }
                             } else {
                                 complete = false;
@@ -1164,7 +1101,7 @@ impl TextRenderer {
                             screen_rect,
                             color,
                             glyph_offset: entry.glyph_offset,
-                            cmd_texel_count: 0,
+                            cmd_texels: 0,
                             clip: sluggrs::UNBOUNDED_CLIP,
                             depth: metadata_to_depth(glyph.metadata),
                             ppem: glyph.font_size * text_area.scale,
@@ -1443,7 +1380,7 @@ impl TextRenderer {
                 // A ring owns the fill of every glyph it covers, so those
                 // instances must not also run the normal pipeline - a
                 // zero-alpha fill would still write depth and stencil. The
-                // uncovered instances (COLRv0 layers, COLRv1) still draw
+                // uncovered instances (color glyphs) still draw
                 // normally, and the runs interleave to preserve glyph order.
                 Some(ring) => {
                     let uniform_offset = border_uniforms.len() as u32;
@@ -1988,7 +1925,7 @@ mod tests {
             screen_rect: [x, 0.0, 1.0, 1.0],
             color: [1.0; 4],
             glyph_offset: 1,
-            cmd_texel_count: 0,
+            cmd_texels: 0,
             clip: sluggrs::UNBOUNDED_CLIP,
             depth: 0.0,
             ppem: 12.0,
@@ -2124,7 +2061,7 @@ mod tests {
             screen_rect: [2.0, 2.0, 2.0, 2.0],
             color: [0.0; 4],
             glyph_offset: 0,
-            cmd_texel_count: 0,
+            cmd_texels: 0,
             clip: sluggrs::UNBOUNDED_CLIP,
             depth: 0.0,
             ppem: 0.0,
@@ -2166,7 +2103,7 @@ mod tests {
             screen_rect: [x, 2.0, 2.0, 2.0],
             color: [0.0; 4],
             glyph_offset: 0,
-            cmd_texel_count: 0,
+            cmd_texels: 0,
             clip: sluggrs::UNBOUNDED_CLIP,
             depth: 0.0,
             ppem: 0.0,
@@ -2222,7 +2159,7 @@ mod tests {
             screen_rect: [x, 0.0, 4.0, 4.0],
             color: [1.0; 4],
             glyph_offset: 0,
-            cmd_texel_count: 0,
+            cmd_texels: 0,
             clip: sluggrs::UNBOUNDED_CLIP,
             depth,
             ppem: 16.0,
@@ -2249,7 +2186,7 @@ mod tests {
             screen_rect: [0.0, 0.0, 4.0, 4.0],
             color: [1.0; 4],
             glyph_offset: 0,
-            cmd_texel_count: 0,
+            cmd_texels: 0,
             clip: sluggrs::UNBOUNDED_CLIP,
             depth: 0.5,
             ppem: 16.0,

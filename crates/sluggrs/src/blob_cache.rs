@@ -21,23 +21,11 @@ pub(crate) enum BlobKind {
         bounds: [f32; 4],
         units_per_em: f32,
     },
-    ColorV0 {
-        units_per_em: f32,
-        layers: Box<[CachedColorLayer]>,
-    },
-    ColorV1 {
+    Color {
         bounds: [f32; 4],
         units_per_em: f32,
-        cmd_texel_count: u32,
+        cmd_texels: u32,
     },
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct CachedColorLayer {
-    pub offset: Option<u32>,
-    pub bounds: [f32; 4],
-    pub color: [f32; 4],
-    pub use_foreground: bool,
 }
 
 #[derive(Default, Clone, Copy, Debug)]
@@ -67,8 +55,7 @@ impl GlyphBlobCache {
     }
     pub(crate) fn take(&mut self, key: &OutlineKey) -> Option<CachedBlob> {
         let entry = self.entries.remove(key)?;
-        self.bytes -= entry.data.len() * std::mem::size_of::<i32>()
-            + crate::atlas::relocation_bytes(&entry.kind);
+        self.bytes -= entry.data.len() * std::mem::size_of::<i32>();
         self.stats.bytes = self.bytes;
         self.stats.hits += 1;
         Some(entry)
@@ -96,10 +83,7 @@ impl GlyphBlobCache {
         self.bytes = self
             .entries
             .values()
-            .map(|entry| {
-                entry.data.len() * std::mem::size_of::<i32>()
-                    + crate::atlas::relocation_bytes(&entry.kind)
-            })
+            .map(|entry| entry.data.len() * std::mem::size_of::<i32>())
             .sum();
         self.stats.bytes = self.bytes;
         self.stats.budget_evictions += budget_evictions;

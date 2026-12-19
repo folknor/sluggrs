@@ -1,45 +1,40 @@
-use sluggrs_iced::outline::{
-    ColorGlyphInfo, char_to_glyph_id, extract_color_info, extract_outline,
-};
+use std::sync::Arc;
 
-#[test]
-fn noto_color_emoji_colrv1() {
-    let font_data = include_bytes!("../examples/fonts/NotoColorEmoji-Regular.ttf");
-    let gid = char_to_glyph_id(font_data.as_slice(), 0, '\u{1F600}').expect("U+1F600 in cmap");
-    let info = extract_color_info(font_data.as_slice(), 0, gid, &[]);
-    match &info {
-        Some(ColorGlyphInfo::V1(v1)) => {
-            assert!(v1.cmd_count > 0, "expected commands, got 0");
-            assert!(!v1.sub_glyphs.is_empty(), "expected sub-glyphs");
-        }
-        Some(ColorGlyphInfo::V0Layers(_)) => panic!("expected V1, got V0"),
-        None => panic!("no color info for U+1F600"),
-    }
+use sluggrs::{Atlas, FontKey, OutlineKey, Resolved, VariationKey};
+use sluggrs_iced::outline::{char_to_glyph_id, extract_outline};
+
+fn resolve_color(font_data: &'static [u8], ch: char, budget: u64) -> Resolved {
+    let mut atlas: Atlas = Atlas::new(budget);
+    let font = FontKey(0);
+    atlas
+        .register_font(font, Arc::new(font_data), 0)
+        .expect("register fixture");
+    let glyph = char_to_glyph_id(font_data, 0, ch).expect("fixture cmap");
+    let key =
+        OutlineKey::new(font, u32::from(glyph), VariationKey::default(), false).expect("glyph ID");
+    atlas.begin_frame();
+    atlas.resolve(&key)
 }
 
 #[test]
-fn twemoji_colrv0_layers() {
-    let font_data = include_bytes!("../examples/fonts/TwemojiCOLRv0.ttf");
-    let emojis = ['\u{1F600}', '\u{1F60D}', '\u{1F525}', '\u{2764}'];
-    for ch in emojis {
-        let gid = char_to_glyph_id(font_data.as_slice(), 0, ch)
-            .unwrap_or_else(|| panic!("U+{:04X} not in cmap", ch as u32));
-        let color_info = extract_color_info(font_data.as_slice(), 0, gid, &[]);
-        match &color_info {
-            Some(ColorGlyphInfo::V0Layers(layers)) => {
-                assert!(!layers.is_empty(), "U+{:04X}: V0 but no layers", ch as u32);
-                for (i, l) in layers.iter().enumerate() {
-                    let outline = extract_outline(font_data.as_slice(), 0, l.glyph_id, &[]);
-                    assert!(
-                        outline.is_some(),
-                        "U+{:04X} layer {i}: glyph_id={} has no outline",
-                        ch as u32,
-                        l.glyph_id,
-                    );
-                }
-            }
-            _ => panic!("U+{:04X}: expected V0Layers", ch as u32),
-        }
+fn noto_color_emoji_colrv1() {
+    let font = include_bytes!("../examples/fonts/NotoColorEmoji-Regular.ttf");
+    let Resolved::Color(entry) = resolve_color(font, '\u{1F600}', 1 << 24) else {
+        panic!("expected a COLRv1 program inside its clip box");
+    };
+    assert!(entry.cmd_texels > 0);
+}
+
+#[test]
+fn twemoji_colrv0_commands() {
+    let font = include_bytes!("../examples/fonts/TwemojiCOLRv0.ttf");
+    for ch in ['\u{1F600}', '\u{1F60D}', '\u{1F525}', '\u{2764}'] {
+        let Resolved::Color(entry) = resolve_color(font, ch, 1 << 24) else {
+            panic!("expected solid commands for U+{:04X}", ch as u32);
+        };
+        assert!(entry.cmd_texels >= 2);
+        assert_eq!(entry.cmd_texels % 2, 0);
+        assert!(matches!(resolve_color(font, ch, 64), Resolved::Overflow));
     }
 }
 

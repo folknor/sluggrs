@@ -10,10 +10,7 @@ use wgpu::{
     RenderPass, RenderPipeline, TextureFormat,
 };
 
-use crate::glyph_cache::{
-    COLOR_V1_VECTOR_GLYPH, COLOR_VECTOR_GLYPH, ColorGlyphEntry, ColorV1GlyphEntry, GlyphEntry,
-    GlyphKey, NON_VECTOR_GLYPH,
-};
+use crate::glyph_cache::{COLOR_VECTOR_GLYPH, GlyphEntry, GlyphKey, NON_VECTOR_GLYPH};
 use crate::gpu_cache::Cache;
 use crate::raster_text::{NonVectorGlyph, RasterState, RasterVertex};
 use crate::text_renderer::{BorderCapacity as BorderRequirement, TextRenderer};
@@ -308,16 +305,9 @@ impl TextAtlas {
         None
     }
 
-    pub(crate) fn color_glyph(&self, key: &GlyphKey) -> Option<&ColorGlyphEntry> {
+    pub(crate) fn color_glyph(&self, key: &GlyphKey) -> Option<&ColorEntry> {
         match self.core.get(self.keys.get(key)?.as_ref()?)? {
-            Resolved::Color(ColorEntry::Layers(entry)) => Some(entry),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn color_v1_glyph(&self, key: &GlyphKey) -> Option<&ColorV1GlyphEntry> {
-        match self.core.get(self.keys.get(key)?.as_ref()?)? {
-            Resolved::Color(ColorEntry::Commands(entry)) => Some(entry),
+            Resolved::Color(entry) => Some(entry),
             _ => None,
         }
     }
@@ -572,8 +562,7 @@ impl TextAtlas {
 fn adapter_entry(entry: &Resolved) -> GlyphEntry {
     match entry {
         Resolved::Mono(entry) => *entry,
-        Resolved::Color(ColorEntry::Layers(_)) => COLOR_VECTOR_GLYPH,
-        Resolved::Color(ColorEntry::Commands(_)) => COLOR_V1_VECTOR_GLYPH,
+        Resolved::Color(_) => COLOR_VECTOR_GLYPH,
         Resolved::NotVector | Resolved::Overflow => NON_VECTOR_GLYPH,
     }
 }
