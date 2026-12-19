@@ -427,6 +427,7 @@ async fn init_render_state(window: Arc<Window>) -> RenderState {
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: Some(&surface),
             force_fallback_adapter: false,
+            apply_limit_buckets: false,
         })
         .await
         .expect("failed to find adapter");
@@ -675,7 +676,7 @@ fn render(state: &mut RenderState) {
         }
     }
 
-    frame.present();
+    state.queue.present(frame);
     state.atlas.trim();
 }
 

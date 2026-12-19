@@ -112,9 +112,9 @@ costs.
 
 - Rust (edition 2024, MSRV per `rust-version` in `Cargo.toml`)
 - cosmic-text (shaping, layout, font system) - the same git rev as iced, see below
-- skrifa 0.40 (glyph outline extraction)
-- wgpu 29 (GPU textures, render pipeline)
-- hotpath 0.28 (function-level profiling, brokkr integration)
+- skrifa (glyph outline extraction) - the version cosmic-text uses, see below
+- wgpu (GPU textures, render pipeline) - the major iced uses, see below
+- hotpath (function-level profiling, brokkr integration)
 - WGSL shaders (translated from Slug HLSL reference, MIT licensed)
 
 ### Deliberate version pins
@@ -137,8 +137,9 @@ and cosmic-text is a git dependency on purpose:
   sluggrs (not re-exported, no types cross the iced boundary). Bump only
   when cosmic-text does.
 - **wgpu must match iced.** wgpu types (`Device`, `RenderPass`,
-  `TextureFormat`) cross the sluggrs/iced API boundary, so wgpu 30 has to
-  wait for upstream iced.
+  `TextureFormat`) cross the sluggrs/iced API boundary, so a new wgpu major
+  has to wait for upstream iced. `wgpu-profiler` (dev-only) must be a
+  release built for the same wgpu major.
 
 hotpath has no downstream coupling and can be bumped freely.
 

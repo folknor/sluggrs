@@ -609,6 +609,7 @@ async fn init_render_state(window: Arc<Window>) -> RenderState {
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: Some(&surface),
             force_fallback_adapter: false,
+            apply_limit_buckets: false,
         })
         .await
         .expect("failed to find adapter");
@@ -1194,7 +1195,7 @@ async fn init_render_state(window: Arc<Window>) -> RenderState {
         vertex: wgpu::VertexState {
             module: &shader,
             entry_point: Some("vs_main"),
-            buffers: &[wgpu::VertexBufferLayout {
+            buffers: &[Some(wgpu::VertexBufferLayout {
                 array_stride: std::mem::size_of::<GlyphInstance>() as u64,
                 step_mode: wgpu::VertexStepMode::Instance,
                 attributes: &[
@@ -1219,7 +1220,7 @@ async fn init_render_state(window: Arc<Window>) -> RenderState {
                         shader_location: 3,
                     },
                 ],
-            }],
+            })],
             compilation_options: wgpu::PipelineCompilationOptions::default(),
         },
         fragment: Some(wgpu::FragmentState {
@@ -1359,7 +1360,7 @@ fn render(state: &mut RenderState) {
         }
     }
 
-    frame.present();
+    state.queue.present(frame);
 }
 
 fn main() {

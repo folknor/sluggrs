@@ -1497,6 +1497,7 @@ impl TextRenderer {
             self.vertex_buffer
                 .slice(..)
                 .get_mapped_range_mut()
+                .expect("vertex buffer was created with mapped_at_creation")
                 .slice(..vertices_raw.len())
                 .copy_from_slice(vertices_raw);
             self.vertex_buffer.unmap();
