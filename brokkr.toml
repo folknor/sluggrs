@@ -79,10 +79,31 @@ debug = true
 [[check]]
 name = "workspace"
 
-# Check the core without features contributed by the adapter's dependencies.
+# A singleton selection checks the core independently of the adapter.
+# Neither crate declares default features, so no-default duplicates this shape.
 [[check]]
 name = "core"
 packages = ["sluggrs"]
+feature_unification = "selected"
+
+# Explicit check sweeps replace the implicit all-features sweep. Compile both
+# profiling modes, including examples, while running tests in the default shape.
+# Name both members so scoped core checks still compile instrumentation.
+[[lint_sweep]]
+name = "hotpath"
+features = ["sluggrs-iced/hotpath", "sluggrs/hotpath"]
+
+[[lint_sweep]]
+name = "hotpath-alloc"
+features = ["sluggrs-iced/hotpath-alloc", "sluggrs/hotpath-alloc"]
+
+# Guard the core's direct production dependencies. Its standalone GPU example
+# can use wgpu as a dev-dependency without adding it to the consumer graph.
+[[dependency_rule]]
+name = "core-production-dependencies"
+from = "sluggrs"
+allow = ["bytemuck", "hotpath", "skrifa"]
+kinds = ["normal", "build"]
 
 # Script benches (brokkr man bench). Every example bench shares one script:
 # the example does its own timing and prints key=value lines on stderr, which

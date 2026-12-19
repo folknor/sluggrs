@@ -261,6 +261,14 @@ item's entry here once it lands; delete this document when the last lands
 - **core-4 Instance and color contract.** 64-byte GlyphInstance with clip,
   the Params flags, COLRv1 foreground and opacity fix, border shader decode
   removal, iced compatibility mapping; visual snapshots re-approved.
+  Also: an optional coverage contrast/gamma step for GPUI parity. GPUI's
+  grayscale glyph path runs coverage through
+  `apply_contrast_and_gamma_correction` with `GammaParams` (gamma ratios,
+  enhanced contrast that responds to light-on-dark text) in
+  `research/gpui/crates/gpui_renderer_wgpu/src/shaders.wgsl`; without it
+  Slug text looks lighter and thinner than GPUI's raster text. The step acts
+  on coverage inside `fs_main`, so a host cannot apply it from outside. Off
+  by default, so iced's pixels are unchanged.
 - **core-5 COLR unification.** COLRv0 as command blobs, admission and
   semantic validation, cmd_texels ABI, per-layer supersampling; snapshots
   re-approved.
