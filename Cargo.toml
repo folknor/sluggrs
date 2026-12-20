@@ -18,7 +18,13 @@ rust-version = "1.99"
 license = "MIT OR Apache-2.0 OR Zlib"
 description = "GPU vector text rendering with the Slug algorithm"
 repository = "https://github.com/folknor/sluggrs"
+documentation = "https://docs.rs/sluggrs"
+readme = "README.md"
+keywords = ["text", "font", "gpu", "wgpu", "slug"]
+categories = ["rendering", "graphics", "gui"]
+publish = ["crates-io"]
 include = [
+    "/CHANGELOG.md",
     "/src/**",
     "/tests/**",
     "/examples/core_atlas.rs",
