@@ -386,6 +386,14 @@ struct CosmicHost<'a> {
     faces: &'a mut Faces,
 }
 
+fn vector_position(glyph: &LayoutGlyph) -> [f32; 2] {
+    // Match LayoutGlyph::physical before scaling and pixel quantization.
+    [
+        glyph.x + glyph.font_size * glyph.x_offset,
+        glyph.y - glyph.font_size * glyph.y_offset,
+    ]
+}
+
 impl renderer::TextHost for CosmicHost<'_> {
     type Source = Buffer;
     type RasterToken = LayoutGlyph;
@@ -434,10 +442,7 @@ impl renderer::TextHost for CosmicHost<'_> {
                         synthetic_italic: glyph
                             .cache_key_flags
                             .contains(CacheKeyFlags::FAKE_ITALIC),
-                        // Preserve the adapter's historical vector positioning.
-                        // Cosmic's physical positioning applies scaled em offsets
-                        // and glyph.y, so marked glyphs can move on raster fallback.
-                        position: [glyph.x + glyph.x_offset, glyph.y_offset],
+                        position: vector_position(glyph),
                         size: glyph.font_size,
                         color: glyph.color_opt.map(neutral_color),
                         metadata: glyph.metadata,
@@ -512,5 +517,68 @@ impl renderer::TextHost for CosmicHost<'_> {
             color,
             pixels: image.data,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cosmic_text::{Attrs, Family, Metrics, Shaping};
+    use renderer::TextHost;
+
+    #[test]
+    fn shaped_mark_vector_and_raster_positions_agree() {
+        let mut db = fontdb::Database::new();
+        db.load_font_data(include_bytes!("../../../examples/fonts/InterVariable.ttf").to_vec());
+        let mut fonts = FontSystem::new_with_locale_and_db("en-US".into(), db);
+        let mut buffer = Buffer::new(&mut fonts, Metrics::new(32.0, 41.0));
+        buffer.set_text(
+            "x\u{0301}\u{0307}",
+            &Attrs::new().family(Family::Name("Inter")),
+            Shaping::Advanced,
+            None,
+        );
+        buffer.shape_until_scroll(&mut fonts, false);
+
+        let mut swash = SwashCache::new();
+        let mut faces = Faces::default();
+        let mut host = CosmicHost {
+            fonts: &mut fonts,
+            swash: &mut swash,
+            faces: &mut faces,
+        };
+        let mut runs = Vec::new();
+        host.visit_runs(&buffer, &mut |run| runs.push(run));
+        assert_eq!(runs.len(), 1);
+        let run = &runs[0];
+        let mark = run
+            .glyphs
+            .iter()
+            .find(|glyph| glyph.raster_token.x_offset != 0.0 && glyph.raster_token.y_offset > 0.0)
+            .expect("Inter must shape a mark with both offsets and an upward shift");
+        assert!(mark.position[1] < run.glyphs[0].position[1]);
+
+        let mut glyph = mark.raster_token.clone();
+        glyph.x = 10.0;
+        glyph.y = 4.0;
+        glyph.font_size = 32.0;
+        glyph.x_offset = -0.25;
+        glyph.y_offset = 0.5;
+        assert_eq!(vector_position(&glyph), [2.0, -12.0]);
+
+        for scale in [1.0, 1.5, 2.0] {
+            for origin in [[8.375, 70.625], [-40.375, -70.625]] {
+                let [x, y] = mark.position;
+                let vector_x = origin[0] + x * scale;
+                let vector_y = origin[1] + (run.baseline + y) * scale;
+                let raster = host
+                    .raster_placement(&mark.raster_token, origin, scale, run.baseline)
+                    .expect("a shaped glyph has raster placement");
+                let raster_x = raster.origin[0] as f32 + raster.key.x_bin.as_float();
+                let raster_y = raster.origin[1] as f32;
+                assert!((vector_x - raster_x).abs() <= 0.125 + 0.0001);
+                assert!((vector_y - raster_y).abs() <= 1.5 + 0.0001);
+            }
+        }
     }
 }

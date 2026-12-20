@@ -1,9 +1,11 @@
 # sluggrs
 
-GPU-based vector text rendering using the Slug algorithm. Drop-in
-replacement for cryoglyph in iced's wgpu text rendering pipeline. Evaluates
-quadratic bezier curves per-pixel in fragment shaders -
-resolution-independent, no texture atlas needed.
+GPU-based vector text rendering using the Slug algorithm. Evaluates
+quadratic bezier curves per-pixel in fragment shaders - resolution-independent,
+no texture atlas needed. One published crate: a wgpu-independent core (used
+directly by GPUI) and a wgpu 30 renderer behind the `wgpu` feature, which
+the unpublished `sluggrs-cosmic` facade turns into a drop-in replacement for
+cryoglyph in iced.
 
 ## Project structure
 
@@ -11,7 +13,7 @@ resolution-independent, no texture atlas needed.
 
 - `lib.rs` - Core API, GlyphInstance and vector shader sources
 - `outline.rs` - Glyph extraction via skrifa, cubic-to-quadratic conversion, COLR
-- `prepare.rs` - Line segment perturbation and synthetic italic shear
+- `prepare.rs` - Synthetic italic shear (outlines otherwise pass through)
 - `prep.rs` - Mono glyph preparation
 - `band.rs` - Spatial index for shader curve lookup
 - `simple_shader.wgsl` - Vector fill shader with half-pixel quad padding

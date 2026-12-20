@@ -94,10 +94,14 @@ It maps fontdb IDs to renderer face IDs, derives `wght` when the face has
 that axis and maps `FAKE_ITALIC` to synthetic italic. The facade keeps
 cosmic's `LayoutGlyph::physical` and `SwashCache` for raster production.
 Swash's ambiguous `None` is treated as unavailable so it can be retried.
-For compatibility, vector placement retains the adapter's original
-interpretation of nonzero shaping offsets. Raster placement uses cosmic's
-scaled and signed shaping offsets, so fallback can shift a glyph with such
-offsets.
+Vector placement uses cosmic's continuous glyph position in layout
+pixels: x plus the x shaping offset times the glyph font size, and y
+minus the y shaping offset times the glyph font size. The renderer applies
+the area scale and run baseline. Raster placement bins x to quarter
+pixels, truncates device y toward zero for hinting, and adds the separately
+rounded scaled baseline. This can shift the raster anchor by up to 0.125
+pixel in x and about 1.5 pixels in y before accounting for glyph bearings
+or raster hinting of the outline.
 
 The legacy facade entry points submit anonymous areas. The identity-aware
 entry points accept caller-owned snapshot tokens. Paragraph layout snapshots
