@@ -1,9 +1,16 @@
 # Wgpu text renderer and cosmic facade
 
-`sluggrs-iced` provides the neutral wgpu 30 renderer. It owns the GPU cache,
+The additive `wgpu` feature provides the neutral wgpu 30 renderer at
+`sluggrs::renderer`. It owns the GPU cache,
 atlas, renderer, viewport, decorations and raster texture. Its input uses
 `TextHost`, `TextArea` and RGBA8 `Color`. The [core contract](core-api.md)
 covers the underlying atlas and frame protocol.
+
+The production dependency on wgpu 30 disables its default features and
+enables `std` and `wgsl`, matching iced's bare renderer. The host selects
+GPU backends. The standalone GPU test sweep enables Vulkan explicitly.
+docs.rs enables the renderer feature so the published API docs cover both
+the core and renderer.
 
 `sluggrs-cosmic` adapts cosmic-text buffers and fonts to the renderer and
 provides the cryoglyph-shaped interface used by iced's `wgpu/src/text.rs`.

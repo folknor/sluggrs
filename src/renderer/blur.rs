@@ -89,11 +89,15 @@ impl BlurResources {
     pub fn new(device: &Device) -> Self {
         let module = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("sluggrs blur shader"),
-            source: ShaderSource::Wgsl(std::borrow::Cow::Borrowed(crate::BLUR_SHADER_WGSL)),
+            source: ShaderSource::Wgsl(std::borrow::Cow::Borrowed(
+                crate::renderer::BLUR_SHADER_WGSL,
+            )),
         });
         let shadow_module = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("sluggrs shadow composite shader"),
-            source: ShaderSource::Wgsl(std::borrow::Cow::Borrowed(crate::SHADOW_SHADER_WGSL)),
+            source: ShaderSource::Wgsl(std::borrow::Cow::Borrowed(
+                crate::renderer::SHADOW_SHADER_WGSL,
+            )),
         });
 
         let entries = |uniform_size: u64| {

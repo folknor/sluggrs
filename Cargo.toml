@@ -1,6 +1,6 @@
 [workspace]
-members = ["crates/sluggrs", "crates/sluggrs-cosmic"]
-default-members = [".", "crates/sluggrs", "crates/sluggrs-cosmic"]
+members = ["crates/sluggrs-cosmic"]
+default-members = [".", "crates/sluggrs-cosmic"]
 exclude = ["examples/emoji_test"]
 resolver = "3"
 
@@ -8,36 +8,61 @@ resolver = "3"
 bytemuck = { version = "1", features = ["derive"] }
 hotpath = "0.34"
 skrifa = "0.44"
+wgpu = { version = "30", default-features = false, features = ["std", "wgsl"] }
 
 [package]
-name = "sluggrs-iced"
+name = "sluggrs"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT OR Apache-2.0 OR Zlib"
+description = "GPU vector text rendering with the Slug algorithm"
+repository = "https://github.com/folknor/sluggrs"
+include = [
+    "/src/**",
+    "/tests/**",
+    "/examples/core_atlas.rs",
+    "/examples/fonts/InterVariable.ttf",
+    "/examples/fonts/Inter-LICENSE.txt",
+    "/reference/**",
+    "/docs/public/sluggrs.png",
+    "/README.md",
+    "/LLM.md",
+    "/LICENSE-*",
+]
+
+[package.metadata.docs.rs]
+features = ["wgpu"]
 
 [features]
-hotpath = ["hotpath/hotpath", "sluggrs/hotpath"]
-hotpath-alloc = ["hotpath", "hotpath/hotpath-alloc", "sluggrs/hotpath-alloc"]
+default = []
+wgpu = ["dep:wgpu", "dep:log"]
+hotpath = ["hotpath/hotpath"]
+hotpath-alloc = ["hotpath", "hotpath/hotpath-alloc"]
 
 [dependencies]
-wgpu = "30"
 bytemuck.workspace = true
-log = "0.4"
 hotpath.workspace = true
+log = { version = "0.4", optional = true }
 rustc-hash = "2"
-sluggrs = { version = "0.1.0", path = "crates/sluggrs" }
+skrifa.workspace = true
+wgpu = { workspace = true, optional = true }
 
 [dev-dependencies]
-skrifa.workspace = true
 pollster = "1"
-winit = "0.30"
-env_logger = "0.11.10"
-wgpu-profiler = "0.28"
+wgpu31 = { package = "wgpu", version = "31" }
 
-[[example]]
-name = "demo"
-path = "examples/demo.rs"
+[[test]]
+name = "band_ref_regression_test"
+required-features = ["wgpu"]
+
+[[test]]
+name = "neutral_renderer_test"
+required-features = ["wgpu"]
+
+[[test]]
+name = "solver_regression_test"
+required-features = ["wgpu"]
 
 [lints]
 workspace = true

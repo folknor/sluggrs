@@ -307,7 +307,7 @@ impl Cache {
         let shader = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("sluggrs border shader"),
             source: ShaderSource::Wgsl(std::borrow::Cow::Borrowed(
-                crate::BORDER_SHADER_WGSL.as_str(),
+                crate::renderer::BORDER_SHADER_WGSL.as_str(),
             )),
         });
         // A fill-owning Ring keeps the caller's state verbatim; only an
@@ -405,7 +405,7 @@ impl Cache {
         let shader = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("sluggrs mask shader"),
             source: ShaderSource::Wgsl(std::borrow::Cow::Borrowed(
-                crate::BORDER_SHADER_WGSL.as_str(),
+                crate::renderer::BORDER_SHADER_WGSL.as_str(),
             )),
         });
         let pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
@@ -421,8 +421,8 @@ impl Cache {
                 module: &shader,
                 entry_point: Some("fs_mask"),
                 targets: &[Some(ColorTargetState {
-                    format: crate::blur::MASK_FORMAT,
-                    blend: Some(crate::blur::mask_blend()),
+                    format: crate::renderer::blur::MASK_FORMAT,
+                    blend: Some(crate::renderer::blur::mask_blend()),
                     write_mask: ColorWrites::RED,
                 })],
                 compilation_options: PipelineCompilationOptions::default(),
@@ -445,4 +445,4 @@ impl Cache {
     }
 }
 
-pub(crate) use sluggrs::Params;
+pub(crate) use crate::Params;

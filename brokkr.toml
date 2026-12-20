@@ -77,31 +77,30 @@ debug = true
 default_profile = "default"
 
 [test.profiles.default]
-description = "Edit loop: the workspace and the standalone core"
-sweeps = ["workspace", "core"]
+description = "Core, standalone renderer and cosmic facade"
+sweeps = ["core", "renderer", "cosmic"]
 
-# GPU-gated tests are #[ignore]d so a plain check runs without a GPU. All of
-# them live in the adapter; the core has none, so a workspace-wide ignored run
-# would fail on the core sweep's empty selection.
 [test.profiles.gpu]
-description = "Adapter tests including the GPU-gated ones: brokkr check --profile gpu"
-sweeps = ["adapter"]
+description = "Standalone renderer and cosmic facade including GPU-gated tests"
+sweeps = ["renderer", "cosmic"]
 include_ignored = true
 
 [[check]]
-name = "workspace"
-
-# A singleton selection checks the core independently of the adapter.
-# Neither crate declares default features, so no-default duplicates this shape.
-[[check]]
 name = "core"
 packages = ["sluggrs"]
+no_default_features = true
 feature_unification = "selected"
 
-# The adapter alone, for the gpu profile.
 [[check]]
-name = "adapter"
-packages = ["sluggrs-iced", "sluggrs-cosmic"]
+name = "renderer"
+packages = ["sluggrs"]
+features = ["wgpu", "wgpu/vulkan"]
+feature_unification = "selected"
+
+[[check]]
+name = "cosmic"
+packages = ["sluggrs-cosmic"]
+feature_unification = "selected"
 
 # Each member's production targets resolved alone (the cargo install /
 # downstream-dependency boundary), so neither library can compile only
@@ -126,20 +125,20 @@ features = ["sluggrs-cosmic/hotpath", "sluggrs/hotpath"]
 name = "hotpath-alloc"
 features = ["sluggrs-cosmic/hotpath-alloc", "sluggrs/hotpath-alloc"]
 
-# Guard the core's direct production dependencies. Its standalone GPU example
-# can use wgpu as a dev-dependency without adding it to the consumer graph.
+# Keep the production dependency boundary closed. These are manifest rules;
+# brokkr does not currently evaluate an isolated, resolved feature graph.
 [[dependency_rule]]
-name = "core-production-dependencies"
+name = "sluggrs-production-dependencies"
 from = "sluggrs"
-allow = ["bytemuck", "hotpath", "rustc-hash", "skrifa"]
+allow = ["bytemuck", "hotpath", "log", "rustc-hash", "skrifa", "wgpu"]
 kinds = ["normal", "build"]
 
-# Keep cosmic-text and swash on the facade side of the renderer boundary.
 [[dependency_rule]]
-name = "renderer-production-dependencies"
-from = "sluggrs-iced"
-allow = ["bytemuck", "hotpath", "log", "rustc-hash", "sluggrs", "wgpu"]
+name = "optional-renderer-dependencies"
+from = "sluggrs"
+forbid = ["log", "wgpu"]
 kinds = ["normal", "build"]
+optional = false
 
 # Script benches (brokkr man bench). Every example bench shares one script:
 # the example does its own timing and prints key=value lines on stderr, which

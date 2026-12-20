@@ -1,16 +1,16 @@
+use crate::{Atlas, BlobCacheStats, FontKey, OutlineKey, Resolved, SupplementKind};
 use rustc_hash::FxHashMap;
-use sluggrs::{Atlas, BlobCacheStats, FontKey, OutlineKey, Resolved, SupplementKind};
 use wgpu::{
     BindGroup, Buffer, CommandEncoder, DepthStencilState, Device, MultisampleState, Queue,
     RenderPass, RenderPipeline, TextureFormat,
 };
 
-use crate::gpu_cache::Cache;
-use crate::input::{Face, RasterStamp, TextHost};
-use crate::raster_text::{NonVectorGlyph, RasterState, RasterVertex};
-use crate::text_renderer::{BorderCapacity as BorderRequirement, TextRenderer};
-use crate::types::ColorMode;
-use crate::viewport::Viewport;
+use crate::renderer::gpu_cache::Cache;
+use crate::renderer::input::{Face, RasterStamp, TextHost};
+use crate::renderer::raster_text::{NonVectorGlyph, RasterState, RasterVertex};
+use crate::renderer::text_renderer::{BorderCapacity as BorderRequirement, TextRenderer};
+use crate::renderer::types::ColorMode;
+use crate::renderer::viewport::Viewport;
 
 const INITIAL_BUFFER_CAPACITY: u32 = 131_072;
 const BORDER: SupplementKind = SupplementKind(0);
@@ -207,7 +207,7 @@ impl<K: Clone + Eq + std::hash::Hash> TextAtlas<K> {
         let Some(outline) = self.core.outline(key) else {
             return;
         };
-        let Ok(prepared) = crate::border::prepare_border(
+        let Ok(prepared) = crate::renderer::border::prepare_border(
             &outline,
             entry.glyph_offset,
             entry.units_per_em,
@@ -492,7 +492,7 @@ impl<K: Clone + Eq + std::hash::Hash> TextAtlas<K> {
         multisample: MultisampleState,
         depth_stencil: Option<DepthStencilState>,
         fill_owning: bool,
-    ) -> crate::gpu_cache::BorderPipelineState {
+    ) -> crate::renderer::gpu_cache::BorderPipelineState {
         self.cache.get_or_create_border_pipeline(
             device,
             self.format,
@@ -525,9 +525,9 @@ fn planned_buffer_capacity(
     current_capacity: u32,
     required_capacity: u32,
     max_capacity: u32,
-) -> Result<u32, crate::types::PrepareError> {
+) -> Result<u32, crate::renderer::types::PrepareError> {
     if required_capacity > max_capacity {
-        return Err(crate::types::PrepareError::AtlasFull);
+        return Err(crate::renderer::types::PrepareError::AtlasFull);
     }
 
     let rounded = required_capacity
@@ -549,7 +549,7 @@ fn create_glyph_buffer(device: &Device, capacity_texels: u32) -> wgpu::Buffer {
 #[cfg(test)]
 mod tests {
     use super::planned_buffer_capacity;
-    use crate::types::PrepareError;
+    use crate::renderer::types::PrepareError;
 
     #[test]
     fn capacity_plan_rounds_up_once() {

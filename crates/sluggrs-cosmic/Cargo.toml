@@ -7,18 +7,18 @@ license = "MIT OR Apache-2.0 OR Zlib"
 publish = false
 
 [features]
-hotpath = ["hotpath/hotpath", "sluggrs-iced/hotpath"]
-hotpath-alloc = ["hotpath", "hotpath/hotpath-alloc", "sluggrs-iced/hotpath-alloc"]
+hotpath = ["hotpath/hotpath", "sluggrs/hotpath"]
+hotpath-alloc = ["hotpath", "hotpath/hotpath-alloc", "sluggrs/hotpath-alloc"]
 
 [dependencies]
 cosmic-text = { git = "https://github.com/hecrj/cosmic-text.git", rev = "6adc2364289fd241daed751948a03d0aea5a31ca" }
-sluggrs-iced = { path = "../.." }
-sluggrs = { path = "../sluggrs" }
-wgpu = "30"
+sluggrs = { path = "../..", features = ["wgpu"] }
+wgpu.workspace = true
 skrifa.workspace = true
 rustc-hash = "2"
 
 [dev-dependencies]
+wgpu = { workspace = true, features = ["vulkan", "metal", "dx12", "gles", "parking_lot", "webgpu"] }
 log = "0.4"
 winit = "0.30"
 pollster = "1"
@@ -27,6 +27,10 @@ wgpu-profiler = "0.28"
 png = "0.18"
 bytemuck.workspace = true
 hotpath.workspace = true
+
+[[example]]
+name = "demo"
+path = "examples/demo.rs"
 
 [[example]]
 name = "demo2"

@@ -9,7 +9,7 @@ use std::{
     hash::Hash,
 };
 
-use crate::input::{RasterImage, RasterPlacement, RasterResult, TextHost};
+use crate::renderer::input::{RasterImage, RasterPlacement, RasterResult, TextHost};
 use std::mem;
 
 use wgpu::{

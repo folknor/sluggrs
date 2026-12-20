@@ -801,7 +801,7 @@ mod tests {
 
     #[test]
     fn overflow_retries_after_compaction_and_relocates_only_emitted_supplements() {
-        let bytes: &[u8] = include_bytes!("../../../examples/fonts/InterVariable.ttf");
+        let bytes: &[u8] = include_bytes!("../examples/fonts/InterVariable.ttf");
         let font = FontRef::new(bytes).expect("fixture face");
         let key = |character| {
             let id = font.charmap().map(character).expect("fixture glyph");

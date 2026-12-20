@@ -7,34 +7,27 @@ resolution-independent, no texture atlas needed.
 
 ## Project structure
 
-### iced adapter (`src/`, root package `sluggrs-iced`)
-- `lib.rs` - Public API, core and cosmic_text re-exports, adapter shader sources
-- `glyph_cache.rs` - GlyphKey, GlyphEntry, GlyphMap for resolution-independent caching
-- `gpu_cache.rs` - Shared GPU state (shader, bind group layouts, pipeline cache)
-- `text_atlas.rs` - Curve + band texture management, glyph upload, texture growth
-- `text_renderer.rs` - prepare() + render() pipeline matching cryoglyph's interface
-- `raster_text.rs` + `raster_text.wgsl` - Raster fallback for non-vector
-  glyphs (absorbed from iced)
-- `viewport.rs` - Screen resolution uniform buffer
-- `types.rs` - Resolution, TextBounds, TextArea, ColorMode, error types
-### Core (`crates/sluggrs/src/`, package `sluggrs`)
+### Published crate (`src/`, root package `sluggrs`)
 
-- `lib.rs` - GlyphInstance and vector shader sources
+- `lib.rs` - Core API, GlyphInstance and vector shader sources
 - `outline.rs` - Glyph extraction via skrifa, cubic-to-quadratic conversion, COLR
 - `prepare.rs` - Line segment perturbation and synthetic italic shear
-- `prep.rs` - Mono glyph preparation, paired with the adapter's commit_mono
+- `prep.rs` - Mono glyph preparation
 - `band.rs` - Spatial index for shader curve lookup
 - `simple_shader.wgsl` - Vector fill shader with half-pixel quad padding
+- `renderer/` - Neutral wgpu 30 renderer behind the additive `wgpu` feature.
+  Owns the GPU cache, atlas, viewport, decorations and raster fallback.
+- `crates/sluggrs-cosmic/` - Unpublished cosmic-text facade used by the iced
+  fork via Git. Holds the cosmic integration tests, demos, benches and
+  snapshot target.
 
 ### Other
-- `examples/demo.rs` - Standalone wgpu/winit demo
-- `examples/demo2.rs` - Demo with viewport scroll + MSAA
-- `examples/hotpath.rs` - Profiling binary for brokkr
-- `examples/email_bench.rs`, `email2_bench.rs`, `gpu_bench.rs` - Benchmark
-  targets (email-client scale, mixed-locale, GPU timing)
-- `tests/` - Spike tests and unit tests (GPU-only tests are ignored by default)
+- `examples/core_atlas.rs` - Standalone core example on wgpu 31
+- `crates/sluggrs-cosmic/examples/` - Demos, profiling binaries, benchmarks
+  and the snapshot target
+- `tests/` - Core and renderer tests (GPU-only tests are ignored by default)
 - `reference/` - `core-api.md` (the core contract and GPU ABI) and
-  `iced-adapter.md` (how the adapter maps onto iced)
+  `wgpu-renderer.md` (the renderer and iced facade contracts)
 - `docs/public/` - the README screenshot
 - `research/` (gitignored) - reference checkouts and docs: Slug reference
   shaders, fontations, cosmic-text, cryoglyph, glyphon, vello, mesa,
@@ -66,7 +59,7 @@ Wait and retry - the lock exists to prevent concurrent benchmark interference.
 ```sh
 brokkr check                                  # clippy, rustdoc, tests, member check
 brokkr check -- --test glyph_pipeline_test    # run one test file
-brokkr check --profile gpu                    # adapter tests including the GPU-gated ones
+brokkr check --profile gpu                    # renderer and facade tests including the GPU-gated ones
 brokkr bench                                  # list the declared benches
 brokkr bench render                           # uninstrumented timing, 3 iterations
 brokkr bench --hotpath render                 # per-function timing profile

@@ -1,12 +1,12 @@
 use crate::GlyphInstance;
-use crate::input::{Color, RasterStamp, Run, TextHost};
-use crate::raster_text::{NonVectorGlyph, RasterVertex};
-use crate::text_atlas::TextAtlas;
-use crate::types::{
+use crate::renderer::input::{Color, RasterStamp, Run, TextHost};
+use crate::renderer::raster_text::{NonVectorGlyph, RasterVertex};
+use crate::renderer::text_atlas::TextAtlas;
+use crate::renderer::types::{
     DecorationExtents, DecorationMode, PhysicalDecoration, PrepareError, RenderError, TextArea,
 };
-use crate::viewport::Viewport;
-use sluggrs::{OutlineKey, Resolved};
+use crate::renderer::viewport::Viewport;
+use crate::{OutlineKey, Resolved};
 use std::hash::Hash;
 
 use rustc_hash::FxHashMap;
@@ -17,7 +17,7 @@ use wgpu::{
     MultisampleState, Queue, RenderPass, RenderPipeline,
 };
 
-use crate::types::TextBounds;
+use crate::renderer::types::TextBounds;
 
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -105,23 +105,23 @@ struct OrderedDraw {
 /// twice would double it.
 #[allow(clippy::too_many_arguments)]
 fn encode_blur_job<K: Clone + Eq + Hash>(
-    resources: &mut crate::blur::BlurResources,
+    resources: &mut crate::renderer::blur::BlurResources,
     device: &Device,
     queue: &Queue,
     encoder: &mut CommandEncoder,
     atlas: &TextAtlas<K>,
     instances: &[GlyphInstance],
-    geometry: crate::blur::BlurGeometry,
+    geometry: crate::renderer::blur::BlurGeometry,
     color: [f32; 4],
-    resolution: crate::types::Resolution,
+    resolution: crate::renderer::types::Resolution,
     scroll: [f32; 2],
     flags: u32,
     depth: f32,
-) -> crate::blur::BlurJob {
+) -> crate::renderer::blur::BlurJob {
     debug_assert!(
         instances
             .iter()
-            .all(|instance| instance.clip == sluggrs::UNBOUNDED_CLIP)
+            .all(|instance| instance.clip == crate::UNBOUNDED_CLIP)
     );
     let cache = atlas.cache();
     let (width, height) = geometry.source_size();
@@ -136,7 +136,7 @@ fn encode_blur_job<K: Clone + Eq + Hash>(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: crate::blur::MASK_FORMAT,
+        format: crate::renderer::blur::MASK_FORMAT,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     });
@@ -150,14 +150,14 @@ fn encode_blur_job<K: Clone + Eq + Hash>(
     // adds params.scroll_offset, while `geometry.source` was measured in
     // scrolled space by instance_bounds - so the viewport scroll has to be
     // carried here too, or the mask is displaced by exactly -scroll.
-    let params = crate::gpu_cache::Params {
+    let params = crate::renderer::gpu_cache::Params {
         screen_size: [width as f32, height as f32],
         scroll_offset: [
             scroll[0] - geometry.source[0],
             scroll[1] - geometry.source[1],
         ],
         flags,
-        ..crate::gpu_cache::Params::default()
+        ..crate::renderer::gpu_cache::Params::default()
     };
     let params_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("sluggrs shadow mask params"),
@@ -232,9 +232,9 @@ fn encode_blur_job<K: Clone + Eq + Hash>(
     }
 
     let (_horizontal, vertical) =
-        crate::blur::encode_blur(resources, device, queue, encoder, &mask_view, geometry);
+        crate::renderer::blur::encode_blur(resources, device, queue, encoder, &mask_view, geometry);
 
-    crate::blur::finish_job(
+    crate::renderer::blur::finish_job(
         resources,
         device,
         queue,
@@ -250,7 +250,7 @@ fn encode_blur_job<K: Clone + Eq + Hash>(
 /// atlas storage buffer has been flushed.
 struct PendingBlur {
     instances: std::ops::Range<u32>,
-    geometry: crate::blur::BlurGeometry,
+    geometry: crate::renderer::blur::BlurGeometry,
     color: [f32; 4],
     /// The mask is built from only the instances at this depth, and the
     /// composite is drawn at it.
@@ -397,7 +397,7 @@ fn instance_stream_unchanged(current: &[GlyphInstance], previous: &[GlyphInstanc
 
 #[derive(Clone, Copy, PartialEq)]
 struct FrameView {
-    resolution: crate::types::Resolution,
+    resolution: crate::renderer::types::Resolution,
     scroll: [f32; 2],
     flags: u32,
 }
@@ -431,14 +431,14 @@ pub struct TextRenderer<T = (), K = ()> {
     ring_pipeline: Option<RenderPipeline>,
     /// Blur pipelines and sampler, created on first filtered decoration so a
     /// caller that never blurs pays nothing.
-    blur: Option<crate::blur::BlurResources>,
+    blur: Option<crate::renderer::blur::BlurResources>,
     /// Composite pipeline for the surface format, resolved during prepare so
     /// render does not need the device.
     shadow_pipeline: Option<RenderPipeline>,
     /// This frame's blurred shadows. Rebuilt every prepare: a blurred result
     /// depends on the whole area mask, so an ordinary glyph-cache hit does
     /// not establish that a previous one is still valid.
-    blur_jobs: Vec<crate::blur::BlurJob>,
+    blur_jobs: Vec<crate::renderer::blur::BlurJob>,
     multisample: MultisampleState,
     depth_stencil: Option<DepthStencilState>,
     draws: Vec<OrderedDraw>,
@@ -771,7 +771,7 @@ impl<T, K: Clone + Eq + Hash> TextRenderer<T, K> {
                             color,
                             glyph_offset,
                             cmd_texels,
-                            clip: sluggrs::UNBOUNDED_CLIP,
+                            clip: crate::UNBOUNDED_CLIP,
                             depth,
                             ppem,
                         });
@@ -954,7 +954,7 @@ impl<T, K: Clone + Eq + Hash> TextRenderer<T, K> {
                     if decoration.is_filtered() {
                         let instances =
                             &self.border_instances[border_start as usize..border_end as usize];
-                        let support = crate::types::blur_support(decoration.blur);
+                        let support = crate::renderer::types::blur_support(decoration.blur);
                         // One composite quad carries one depth, so a mask
                         // spanning glyphs at different depths would have to
                         // pick one and be occluded wrongly for the rest.
@@ -967,7 +967,7 @@ impl<T, K: Clone + Eq + Hash> TextRenderer<T, K> {
                             else {
                                 continue;
                             };
-                            let Some(geometry) = crate::blur::BlurGeometry::new(
+                            let Some(geometry) = crate::renderer::blur::BlurGeometry::new(
                                 glyph_bounds,
                                 area.bounds,
                                 decoration.offset,
@@ -1080,7 +1080,7 @@ impl<T, K: Clone + Eq + Hash> TextRenderer<T, K> {
         if !self.pending_blurs.is_empty() {
             let resources = self
                 .blur
-                .get_or_insert_with(|| crate::blur::BlurResources::new(device));
+                .get_or_insert_with(|| crate::renderer::blur::BlurResources::new(device));
             self.shadow_pipeline = Some(
                 resources
                     .shadow_pipeline(
@@ -1405,7 +1405,7 @@ impl<T, K: Clone + Eq + Hash> TextRenderer<T, K> {
     }
 }
 
-fn clipped_bounds(bounds: TextBounds, resolution: crate::types::Resolution) -> [i32; 4] {
+fn clipped_bounds(bounds: TextBounds, resolution: crate::renderer::types::Resolution) -> [i32; 4] {
     [
         bounds.left.max(0),
         bounds.top.max(0),
@@ -1510,7 +1510,7 @@ mod tests {
             color: [1.0; 4],
             glyph_offset: 1,
             cmd_texels: 0,
-            clip: sluggrs::UNBOUNDED_CLIP,
+            clip: crate::UNBOUNDED_CLIP,
             depth: 0.0,
             ppem: 12.0,
         };
@@ -1595,7 +1595,7 @@ mod tests {
             color: [1.0; 4],
             glyph_offset: 0,
             cmd_texels: 0,
-            clip: sluggrs::UNBOUNDED_CLIP,
+            clip: crate::UNBOUNDED_CLIP,
             depth,
             ppem: 16.0,
         };
@@ -1622,7 +1622,7 @@ mod tests {
             color: [1.0; 4],
             glyph_offset: 0,
             cmd_texels: 0,
-            clip: sluggrs::UNBOUNDED_CLIP,
+            clip: crate::UNBOUNDED_CLIP,
             depth: 0.5,
             ppem: 16.0,
         };

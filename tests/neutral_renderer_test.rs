@@ -2,10 +2,10 @@
 
 use std::sync::Arc;
 
-use sluggrs_iced::{
+use sluggrs::outline;
+use sluggrs::renderer::{
     Cache, Color, Face, Glyph, RasterImage, RasterPlacement, RasterResult, RasterStamp, Resolution,
     Run, SourceIdentity, TextArea, TextAtlas, TextBounds, TextHost, TextRenderer, Viewport,
-    outline,
 };
 
 const FONT: &[u8] = include_bytes!("../examples/fonts/InterVariable.ttf");

@@ -364,7 +364,7 @@ pub fn extract_boundary(
     outline: &GlyphOutline,
     max_ppem: f32,
     units_per_em: f32,
-) -> Result<Vec<BoundaryPiece>, crate::types::PrepareError> {
+) -> Result<Vec<BoundaryPiece>, crate::renderer::types::PrepareError> {
     let quantized = quantized_outline(outline);
     let tolerance = BOUNDARY_ERROR_PX * units_per_em / max_ppem.max(f32::MIN_POSITIVE);
     // Coincident-arc discovery runs once per PAIR, trying both directions,
@@ -560,7 +560,7 @@ fn refine_for_distance(
     ppem_ceiling: f32,
     units_per_em: f32,
     out: &mut Vec<BoundaryPiece>,
-) -> Result<(), crate::types::PrepareError> {
+) -> Result<(), crate::renderer::types::PrepareError> {
     let c = piece.curve;
     // A quadratic's maximum deviation from each of sixteen equal-parameter
     // chords is bounded by |p1 - 2*p2 + p3| / (4*16^2).
@@ -688,7 +688,7 @@ fn certify_piece(
     depth: u32,
     excluded: &[usize],
     out: &mut Vec<BoundaryPiece>,
-) -> Result<(), crate::types::PrepareError> {
+) -> Result<(), crate::renderer::types::PrepareError> {
     let mid = eval(c, 0.5);
     let tangent = [c.p3[0] - c.p1[0], c.p3[1] - c.p1[1]];
     let len = (tangent[0] * tangent[0] + tangent[1] * tangent[1]).sqrt();
@@ -753,13 +753,13 @@ fn certify_piece(
                 }
             }
         }
-        return Err(crate::types::PrepareError::AtlasFull);
+        return Err(crate::renderer::types::PrepareError::AtlasFull);
     }
     if depth >= MAX_SUBDIVISION_DEPTH {
         // Neither keeping (above tolerance) nor dropping (no certificate)
         // is sound here, so certification fails conservatively and the
         // caller rejects the blob.
-        return Err(crate::types::PrepareError::AtlasFull);
+        return Err(crate::renderer::types::PrepareError::AtlasFull);
     }
     let (a, b) = split(c);
     let tm = (t0 + t1) * 0.5;
@@ -773,9 +773,9 @@ fn push_piece(
     t0: f32,
     t1: f32,
     out: &mut Vec<BoundaryPiece>,
-) -> Result<(), crate::types::PrepareError> {
+) -> Result<(), crate::renderer::types::PrepareError> {
     if out.len() >= MAX_BOUNDARY_PIECES {
-        return Err(crate::types::PrepareError::AtlasFull);
+        return Err(crate::renderer::types::PrepareError::AtlasFull);
     }
     out.push(BoundaryPiece {
         curve: c,
@@ -913,7 +913,7 @@ pub fn prepare_border(
     units_per_em: f32,
     ppem: f32,
     radius_units: f32,
-) -> Result<PreparedBorder, crate::types::PrepareError> {
+) -> Result<PreparedBorder, crate::renderer::types::PrepareError> {
     let safe_ppem = ppem.max(f32::MIN_POSITIVE);
     let ppem_ceiling = next_power_of_two_f32(safe_ppem * 2.0);
     // Floor the grid at one physical pixel's worth of font units, matching
@@ -923,7 +923,7 @@ pub fn prepare_border(
     // Curve locations are i*2, so a large-enough curve count alone overflows
     // the u16 offset encoding; reject before the expensive boundary pass.
     if quantized.curves.len() * 2 > usize::from(u16::MAX) {
-        return Err(crate::types::PrepareError::AtlasFull);
+        return Err(crate::renderer::types::PrepareError::AtlasFull);
     }
     let certified_boundary = extract_boundary(&quantized, ppem_ceiling, units_per_em)?;
     let mut boundary = Vec::new();
@@ -939,7 +939,7 @@ pub fn prepare_border(
     }
     let band_count = (quantized.curves.len() as u32).clamp(1, 16);
     if !border_band_offsets_fit(&quantized, band_count) {
-        return Err(crate::types::PrepareError::AtlasFull);
+        return Err(crate::renderer::types::PrepareError::AtlasFull);
     }
     let bands = build_border_bands(
         &quantized,
@@ -959,7 +959,7 @@ pub fn prepare_border(
             .iter()
             .any(|location| location.offset > u32::from(u16::MAX))
     {
-        return Err(crate::types::PrepareError::AtlasFull);
+        return Err(crate::renderer::types::PrepareError::AtlasFull);
     }
     let grid_texels = grid.offsets.len() as u32 + grid.candidates.len() as u32;
     let boundary_offset = grid_offset + grid_texels;
@@ -1285,7 +1285,7 @@ mod tests {
         assert_eq!(
             prepare_border(&outline(curves), 0, 1000.0, 16.0, 1.5)
                 .expect_err("u16 offsets must not wrap"),
-            crate::types::PrepareError::AtlasFull
+            crate::renderer::types::PrepareError::AtlasFull
         );
     }
     #[test]

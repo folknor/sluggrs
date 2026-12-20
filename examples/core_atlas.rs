@@ -8,8 +8,9 @@ use skrifa::{
 };
 use sluggrs::{Atlas, FontKey, GlyphInstance, OutlineKey, Params, VariationKey, glyph_instance};
 use wgpu::util::DeviceExt;
+use wgpu31 as wgpu;
 
-const FONT: &[u8] = include_bytes!("../../../examples/fonts/Roboto-Regular.ttf");
+const FONT: &[u8] = include_bytes!("fonts/InterVariable.ttf");
 const WIDTH: u32 = 256;
 const HEIGHT: u32 = 96;
 const ROW_BYTES: u32 = WIDTH * 4;

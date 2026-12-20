@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
+use sluggrs::outline::{char_to_glyph_id, extract_outline};
 use sluggrs::{Atlas, FontKey, OutlineKey, Resolved, VariationKey};
-use sluggrs_iced::outline::{char_to_glyph_id, extract_outline};
 
 fn resolve_color(font_data: &'static [u8], ch: char, budget: u64) -> Resolved {
     let mut atlas: Atlas = Atlas::new(budget);
@@ -18,7 +18,7 @@ fn resolve_color(font_data: &'static [u8], ch: char, budget: u64) -> Resolved {
 
 #[test]
 fn noto_color_emoji_colrv1() {
-    let font = include_bytes!("../examples/fonts/NotoColorEmoji-Regular.ttf");
+    let font = include_bytes!("../../../examples/fonts/NotoColorEmoji-Regular.ttf");
     let Resolved::Color(entry) = resolve_color(font, '\u{1F600}', 1 << 24) else {
         panic!("expected a COLRv1 program inside its clip box");
     };
@@ -27,7 +27,7 @@ fn noto_color_emoji_colrv1() {
 
 #[test]
 fn twemoji_colrv0_commands() {
-    let font = include_bytes!("../examples/fonts/TwemojiCOLRv0.ttf");
+    let font = include_bytes!("../../../examples/fonts/TwemojiCOLRv0.ttf");
     for ch in ['\u{1F600}', '\u{1F60D}', '\u{1F525}', '\u{2764}'] {
         let Resolved::Color(entry) = resolve_color(font, ch, 1 << 24) else {
             panic!("expected solid commands for U+{:04X}", ch as u32);
@@ -43,7 +43,7 @@ fn twemoji_colrv0_commands() {
 #[test]
 fn cff_font_outlines_are_valid() {
     use skrifa::raw::TableProvider;
-    let font_data = include_bytes!("../examples/fonts/EBH Runes.otf");
+    let font_data = include_bytes!("../../../examples/fonts/EBH Runes.otf");
     let font = skrifa::FontRef::from_index(font_data.as_slice(), 0).expect("valid CFF font");
     let num_glyphs = font.maxp().map(|m| m.num_glyphs()).unwrap_or(0);
 

@@ -33,7 +33,7 @@ pub struct TextBounds {
 /// after all per-area vector decoration and fill draws.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TextDecoration {
-    pub color: crate::input::Color,
+    pub color: crate::renderer::input::Color,
     /// Dilation radius in logical pixels. Zero is meaningful: it gives an
     /// undilated copy of the glyph, which is what a plain drop shadow is.
     /// Negative (erosion) is not supported and drops the decoration.
@@ -203,7 +203,7 @@ pub(crate) fn validate_physical(decorations: &[PhysicalDecoration]) -> Result<()
 impl TextDecoration {
     /// A plain outline: dilation with no offset, the shipped border shape.
     /// Painted under the fill, so an opaque fill hides its interior.
-    pub fn outline(color: crate::input::Color, width: f32) -> Self {
+    pub fn outline(color: crate::renderer::input::Color, width: f32) -> Self {
         Self {
             color,
             spread: width,
@@ -214,7 +214,7 @@ impl TextDecoration {
     }
 
     /// A hard drop shadow: the glyph shape translated, undilated.
-    pub fn shadow(color: crate::input::Color, dx: f32, dy: f32) -> Self {
+    pub fn shadow(color: crate::renderer::input::Color, dx: f32, dy: f32) -> Self {
         Self {
             color,
             spread: 0.0,
@@ -229,7 +229,12 @@ impl TextDecoration {
     ///
     /// This is a convolution of the area's whole glyph mask, so touching
     /// glyphs blur together and counters haze shut, exactly as in a browser.
-    pub fn blurred_shadow(color: crate::input::Color, dx: f32, dy: f32, sigma: f32) -> Self {
+    pub fn blurred_shadow(
+        color: crate::renderer::input::Color,
+        dx: f32,
+        dy: f32,
+        sigma: f32,
+    ) -> Self {
         Self {
             color,
             spread: 0.0,
@@ -243,7 +248,7 @@ impl TextDecoration {
     /// are emitted as disjoint regions by one draw. Pair with a transparent
     /// fill color for hollow text, or a translucent one to see the backdrop
     /// through the counter while the ring stays solid.
-    pub fn ring(color: crate::input::Color, width: f32) -> Self {
+    pub fn ring(color: crate::renderer::input::Color, width: f32) -> Self {
         Self {
             color,
             spread: width,
@@ -308,7 +313,7 @@ pub(crate) fn physical_decoration(
         return None;
     }
     Some(PhysicalDecoration {
-        color: crate::text_renderer::color_to_f32(decoration.color),
+        color: crate::renderer::text_renderer::color_to_f32(decoration.color),
         spread,
         offset,
         blur,
@@ -368,12 +373,12 @@ impl Default for TextBounds {
 #[derive(Clone, Copy)]
 pub struct TextArea<'a, S: ?Sized> {
     pub source: &'a S,
-    pub identity: Option<crate::input::SourceIdentity>,
+    pub identity: Option<crate::renderer::input::SourceIdentity>,
     pub left: f32,
     pub top: f32,
     pub scale: f32,
     pub bounds: TextBounds,
-    pub default_color: crate::input::Color,
+    pub default_color: crate::renderer::input::Color,
     pub decorations: &'a [TextDecoration],
 }
 
@@ -533,8 +538,8 @@ mod tests {
         assert_ne!(ColorMode::Accurate, ColorMode::Web);
     }
 
-    fn white() -> crate::input::Color {
-        crate::input::Color::rgb(255, 255, 255)
+    fn white() -> crate::renderer::input::Color {
+        crate::renderer::input::Color::rgb(255, 255, 255)
     }
 
     #[test]

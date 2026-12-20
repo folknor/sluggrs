@@ -1,5 +1,5 @@
-use crate::gpu_cache::{Cache, Params};
-use crate::types::{ColorMode, Resolution};
+use crate::renderer::gpu_cache::{Cache, Params};
+use crate::renderer::types::{ColorMode, Resolution};
 
 use wgpu::{BindGroup, Buffer, BufferUsages, Device, Queue};
 
@@ -15,14 +15,14 @@ impl Viewport {
         let params = Params {
             screen_size: [0.0, 0.0],
             scroll_offset: [0.0, 0.0],
-            flags: sluggrs::SMALL_SIZE_AA,
+            flags: crate::SMALL_SIZE_AA,
             ..Params::default()
         };
 
         let params_buffers = std::array::from_fn(|index| {
             let mut initial = params;
             if index == 1 {
-                initial.flags |= sluggrs::DECODE_PALETTE;
+                initial.flags |= crate::DECODE_PALETTE;
             }
             wgpu::util::DeviceExt::create_buffer_init(
                 device,
@@ -44,7 +44,7 @@ impl Viewport {
 
     fn upload(&self, queue: &Queue) {
         let mut web = self.params;
-        web.flags |= sluggrs::DECODE_PALETTE;
+        web.flags |= crate::DECODE_PALETTE;
         for (buffer, params) in self.params_buffers.iter().zip([self.params, web]) {
             queue.write_buffer(buffer, 0, bytemuck::bytes_of(&params));
         }

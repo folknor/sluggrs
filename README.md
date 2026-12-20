@@ -11,13 +11,19 @@ Built with LLMs. See [LLM.md](LLM.md).
 
 ## Packages
 
-The repository is a Cargo workspace with two packages:
+**`sluggrs`** is the single crates.io package. Its core is always available and provides font registration, outline extraction, band building, the CPU atlas and the WGSL shader. Enable the additive `wgpu` feature for `sluggrs::renderer`, a wgpu 30 renderer that owns the GPU atlas, draws decorations and accepts host-provided layout and raster fallback. The application selects its wgpu backends.
 
-- **`sluggrs`** (`crates/sluggrs`) - the core. It depends on neither wgpu nor cosmic-text. It owns font registration, glyph outline extraction, band building, the CPU-side glyph atlas and its per-frame protocol, instance construction, and the WGSL shader. The GPU side is a documented contract, not wgpu objects: the host creates and owns every buffer, bind group and pipeline, so the core works with whatever wgpu version the host uses.
-- **`sluggrs-iced`** (the root package) - the wgpu 30 renderer with host-provided layout, faces and optional raster fallback. It owns the GPU atlas, text rendering and decorations.
-- **`sluggrs-cosmic`** (`crates/sluggrs-cosmic`) - the private cosmic-text facade implementing the [cryoglyph](https://github.com/iced-rs/cryoglyph)-shaped interface for [iced](https://github.com/iced-rs/iced).
+[GPUI](https://github.com/zed-industries/gpui) uses the core directly on wgpu 31:
 
-The [iced fork](https://github.com/folknor/iced/tree/sluggrs) targets the cosmic facade for its next integration update. [GPUI](https://github.com/zed-industries/gpui) uses the core directly on its own wgpu.
+```toml
+sluggrs = { version = "0.1.0", default-features = false }
+```
+
+**`sluggrs-cosmic`** is an unpublished workspace member containing the cosmic-text glue and the cryoglyph-shaped interface. The [iced fork](https://github.com/folknor/iced/tree/sluggrs) uses it via Git under the local dependency name `sluggrs`. The facade enables the renderer feature and pins the same cosmic-text revision as iced.
+
+```toml
+sluggrs = { package = "sluggrs-cosmic", git = "https://github.com/folknor/sluggrs.git", rev = "..." }
+```
 
 ## Using the core
 
@@ -29,7 +35,7 @@ A host registers fonts under keys of its choosing, then for each frame:
 4. `seal()`, which returns the atlas image to upload into a storage buffer the host owns
 5. draws with the core's shader, then calls `compact_if_needed()` between frames
 
-[`reference/core-api.md`](reference/core-api.md) is the binding contract: the frame protocol, buffer and upload rules, instance layout, color contract and GPU ABI. [`crates/sluggrs/examples/core_atlas.rs`](crates/sluggrs/examples/core_atlas.rs) is a complete host in one file, with no cosmic-text: it registers a font, lays out glyphs, resolves and seals, uploads into its own buffer, and draws into its own pass with two clip rects.
+[`reference/core-api.md`](reference/core-api.md) is the binding contract: the frame protocol, buffer and upload rules, instance layout, color contract and GPU ABI. [`examples/core_atlas.rs`](examples/core_atlas.rs) is a complete host in one file, with no cosmic-text: it registers a font, lays out glyphs, resolves and seals, uploads into its own buffer, and draws into its own pass with two clip rects.
 
 ## Features
 
@@ -40,7 +46,7 @@ A host registers fonts under keys of its choosing, then for each frame:
 - Small-size supersampling and stem darkening, plus an optional contrast and gamma coverage step
 - Per-instance clipping in framebuffer pixels
 - A bounded atlas with pressure-based compaction and a CPU cache for evicted glyphs
-- In `sluggrs-iced`: explicit per-area layout retention and instance upload reuse, raster fallback for bitmap glyphs, and text decorations
+- With the `wgpu` feature: explicit per-area layout retention and instance upload reuse, raster fallback for bitmap glyphs, and text decorations
 
 ## Performance
 

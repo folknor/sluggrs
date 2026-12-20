@@ -2,18 +2,19 @@
 
 ## Packages
 
-Cargo workspace:
+The workspace publishes one package, `sluggrs`. Its unconditional core owns
+fonts, glyph preparation, the CPU atlas image, the frame protocol, instance
+construction, the WGSL and the GPU ABI. Its production dependencies with
+default features disabled are skrifa, bytemuck, rustc-hash and hotpath.
 
-- `sluggrs` - the core. No production dependency on wgpu or cosmic-text. skrifa, bytemuck, rustc-hash,
-  hotpath. Owns fonts, glyph preparation, the CPU atlas image, the
-  frame protocol, instance construction, the WGSL and the documented GPU ABI.
-- `sluggrs-iced` - the neutral wgpu 30 renderer. Owns rendering, the GPU atlas
-  and viewport, decorations and raster storage. Hosts provide layout views,
-  face bytes and optional raster production.
-- `sluggrs-cosmic` - the private cosmic-text facade for the iced fork. See the
-  [renderer and facade contract](wgpu-renderer.md).
+The additive `wgpu` feature exposes `sluggrs::renderer`, the neutral wgpu 30
+renderer. GPUI uses `sluggrs` with `default-features = false` and owns every
+GPU object with its wgpu 31. A dependency graph that also enables the
+renderer still exposes the same wgpu-independent core API.
 
-GPUI depends on `sluggrs` only and owns every GPU object with its wgpu 31.
+The unpublished `sluggrs-cosmic` workspace member supplies the iced fork's
+cosmic-text facade via a Git dependency. See the
+[renderer and facade contract](wgpu-renderer.md).
 
 ## Fonts
 
@@ -249,7 +250,7 @@ Depth is clip-space z with w = 1 and must be in [0, 1].
   stage and provide a nonzero usable atlas budget. With wgpu 31, check the
   vertex and fragment limits as well as the common per-stage limit.
   Hosts use raster when this requirement fails. In iced, the fork owns
-  adapter selection and routing before constructing `sluggrs::Cache`,
+  adapter selection and routing before constructing `sluggrs::renderer::Cache`,
   which receives the device only.
 - Blend: premultiplied alpha. Sample count: any; the shader is
   sample-count agnostic.

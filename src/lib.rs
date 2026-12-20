@@ -1,69 +1,136 @@
-// wgpu's backend type graph (Global -> Hub -> Registry -> RwLock -> Storage ->
-// ...) nests deeper than the default limit of 128, so auto-trait resolution for
-// anything holding a wgpu resource (e.g. `gpu_cache::Inner: Send`) overflows.
-#![recursion_limit = "256"]
+//! Glyph outline extraction, preparation, and the vector shader ABI.
 
-// Public modules for the neutral wgpu renderer
-pub mod gpu_cache;
-pub mod text_atlas;
-pub mod text_renderer;
-pub mod types;
-pub mod viewport;
+// wgpu's backend resource graph exceeds the default auto-trait recursion limit.
+#![cfg_attr(feature = "wgpu", recursion_limit = "256")]
 
-// Low-level modules - public for custom renderers (like the demo) but
-// not part of the stable iced integration API. Internal representations
-// may change.
-pub(crate) mod blur;
-pub mod border;
-pub mod input;
-pub(crate) mod raster_text;
+#[cfg(feature = "wgpu")]
+pub mod renderer;
 
-pub use sluggrs::{GlyphInstance, SIMPLE_SHADER_WGSL, band, outline, prep, prepare};
-
-// Public renderer and host input types
-pub use gpu_cache::Cache;
-pub use input::{
-    Color, Face, FontBytes, Glyph, RasterImage, RasterPlacement, RasterResult, RasterStamp, Run,
-    SourceIdentity, TextHost,
+mod atlas;
+mod blob_cache;
+pub mod glyph;
+pub use atlas::{
+    Atlas, MonoOwner, Resolved, SealedFrame, Supplement, SupplementError, SupplementKind,
 };
-#[doc(hidden)]
-pub use sluggrs::BlobCacheStats;
-pub use text_atlas::TextAtlas;
-pub use text_renderer::TextRenderer;
-pub use types::{
-    ColorMode, DecorationError, DecorationMode, PrepareError, RenderError, Resolution, TextArea,
-    TextBounds, TextDecoration, validate_decorations,
-};
-pub use viewport::Viewport;
+pub use blob_cache::BlobCacheStats;
+pub use glyph::ColorEntry;
+pub mod band;
+mod font;
+pub use font::{FontError, FontKey, OutlineKey, VariationError, VariationKey};
+pub mod outline;
+pub mod prep;
+pub mod prepare;
 
-// Shader sources
-pub(crate) const BLUR_SHADER_WGSL: &str = include_str!("blur_shader.wgsl");
-pub(crate) const SHADOW_SHADER_WGSL: &str = include_str!("shadow_shader.wgsl");
-// Both decoration pipelines use the same fill functions and border entry points.
-pub(crate) static BORDER_SHADER_WGSL: std::sync::LazyLock<String> =
-    std::sync::LazyLock::new(|| {
-        [SIMPLE_SHADER_WGSL, "\n", include_str!("border_shader.wgsl")].concat()
-    });
+/// Core vector fill shader for the packed atlas and axis-aligned glyph instances.
+pub const SIMPLE_SHADER_WGSL: &str = include_str!("simple_shader.wgsl");
+
+/// Per-instance vertex data for a glyph (matches GlyphInstance in shader).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct GlyphInstance {
+    pub screen_rect: [f32; 4],
+    /// Straight foreground in the blend working space. Alpha is glyph opacity.
+    pub color: [f32; 4],
+    pub glyph_offset: u32,
+    pub cmd_texels: u32,
+    pub depth: f32,
+    pub ppem: f32,
+    /// Final framebuffer bounds: left, top, right, bottom.
+    pub clip: [f32; 4],
+}
+
+/// Place a vector glyph at a baseline in screen pixels.
+/// Both COLR formats use one instance.
+pub fn glyph_instance(
+    entry: &Resolved,
+    baseline_origin: [f32; 2],
+    ppem: f32,
+    color: [f32; 4],
+    clip: [f32; 4],
+    depth: f32,
+) -> Option<GlyphInstance> {
+    let (bounds, units_per_em, glyph_offset, cmd_texels) = match entry {
+        Resolved::Mono(entry) => (entry.bounds, entry.units_per_em, entry.glyph_offset, 0),
+        Resolved::Color(entry) => (
+            entry.bounds,
+            entry.units_per_em,
+            entry.glyph_offset,
+            entry.cmd_texels,
+        ),
+        _ => return None,
+    };
+    let [min_x, min_y, max_x, max_y] = bounds;
+    let scale = ppem / units_per_em;
+    Some(GlyphInstance {
+        screen_rect: [
+            baseline_origin[0] + min_x * scale,
+            baseline_origin[1] - max_y * scale,
+            (max_x - min_x) * scale,
+            (max_y - min_y) * scale,
+        ],
+        color,
+        glyph_offset,
+        cmd_texels,
+        depth,
+        ppem,
+        clip,
+    })
+}
+
+pub const UNBOUNDED_CLIP: [f32; 4] = [-1e30, -1e30, 1e30, 1e30];
+/// Enable small-size supersampling and mono stem darkening.
+pub const SMALL_SIZE_AA: u32 = 1;
+/// Decode COLR palette colors into linear RGB before compositing.
+pub const DECODE_PALETTE: u32 = 2;
+/// Apply grayscale contrast and gamma to mono coverage in place of stem darkening.
+pub const COVERAGE_CONTRAST_GAMMA: u32 = 4;
+
+/// Group 0, binding 0 of the simple shader. Flags default to disabled.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct Params {
+    pub screen_size: [f32; 2],
+    pub scroll_offset: [f32; 2],
+    pub flags: u32,
+    pub enhanced_contrast: f32,
+    #[doc(hidden)]
+    pub padding: [u32; 2],
+    pub gamma_ratios: [f32; 4],
+}
+
+const _: () = assert!(std::mem::size_of::<Params>() == 48);
+
+// Hosts share the default atlas across threads through a mutex.
+const _: fn() = {
+    fn require_send<T: Send>() {}
+    require_send::<Atlas>
+};
+
+const _: () = assert!(std::mem::size_of::<GlyphInstance>() == 64);
 
 #[cfg(test)]
-mod shader_tests {
-    /// A zero-spread decoration is specified to reproduce the glyph shape
-    /// exactly, which holds only if both vertex shaders map screen pixels to
-    /// em space identically. The denominator is the place they can silently
-    /// disagree: clamping to one pixel versus guarding the raw dimension
-    /// near zero differ for any glyph dimension between 0 and 1 px, and the
-    /// divergence appears only on sub-pixel glyphs that no ordinary scene
-    /// renders.
+mod glyph_instance_tests {
+    use super::{GlyphInstance, Params};
+    use std::mem::{offset_of, size_of};
+
     #[test]
-    fn both_vertex_shaders_use_the_same_ems_per_pixel_denominator() {
-        const DENOMINATOR: &str = "em_size / max(instance.screen_rect.zw, vec2<f32>(1.0, 1.0))";
-        assert!(
-            super::SIMPLE_SHADER_WGSL.contains(DENOMINATOR),
-            "fill vertex shader changed its screen-to-em mapping"
-        );
-        assert!(
-            include_str!("border_shader.wgsl").contains(DENOMINATOR),
-            "decoration vertex shader must match the fill's screen-to-em mapping"
-        );
+    fn glyph_instance_abi() {
+        assert_eq!(size_of::<GlyphInstance>(), 64);
+        assert_eq!(offset_of!(GlyphInstance, screen_rect), 0);
+        assert_eq!(offset_of!(GlyphInstance, color), 16);
+        assert_eq!(offset_of!(GlyphInstance, glyph_offset), 32);
+        assert_eq!(offset_of!(GlyphInstance, cmd_texels), 36);
+        assert_eq!(offset_of!(GlyphInstance, depth), 40);
+        assert_eq!(offset_of!(GlyphInstance, ppem), 44);
+        assert_eq!(offset_of!(GlyphInstance, clip), 48);
+    }
+
+    #[test]
+    fn params_abi() {
+        assert_eq!(size_of::<Params>(), 48);
+        assert_eq!(offset_of!(Params, scroll_offset), 8);
+        assert_eq!(offset_of!(Params, flags), 16);
+        assert_eq!(offset_of!(Params, enhanced_contrast), 20);
+        assert_eq!(offset_of!(Params, gamma_ratios), 32);
     }
 }

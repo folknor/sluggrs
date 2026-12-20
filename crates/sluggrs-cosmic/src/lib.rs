@@ -9,7 +9,7 @@ use cosmic_text::{CacheKeyFlags, LayoutGlyph, SwashContent, fontdb};
 use rustc_hash::FxHashMap;
 use skrifa::{MetadataProvider, Tag};
 use sluggrs::VariationKey;
-use sluggrs_iced as renderer;
+use sluggrs::renderer;
 use wgpu::{CommandEncoder, DepthStencilState, Device, MultisampleState, Queue, TextureFormat};
 
 pub mod glyph_cache;
@@ -17,14 +17,16 @@ pub mod glyph_cache;
 pub use cosmic_text::{self, Buffer, CacheKey, Color, FontSystem, SwashCache};
 pub use glyph_cache::GlyphKey;
 pub use renderer::{
-    BlobCacheStats, Cache, ColorMode, DecorationError, DecorationMode, GlyphInstance, PrepareError,
-    RenderError, Resolution, SIMPLE_SHADER_WGSL, SourceIdentity, TextBounds, Viewport, band,
-    border, outline, prep, prepare,
+    Cache, ColorMode, DecorationError, DecorationMode, PrepareError, RenderError, Resolution,
+    SourceIdentity, TextBounds, Viewport, border,
+};
+pub use sluggrs::{
+    BlobCacheStats, GlyphInstance, SIMPLE_SHADER_WGSL, band, outline, prep, prepare,
 };
 
 pub mod text_renderer {
     pub use crate::TextRenderer;
-    pub use sluggrs_iced::text_renderer::PrepareStats;
+    pub use sluggrs::renderer::text_renderer::PrepareStats;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

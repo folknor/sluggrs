@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use sluggrs_iced::GlyphInstance;
+use sluggrs::GlyphInstance;
 use wgpu::util::DeviceExt;
 
 use sluggrs::Params;

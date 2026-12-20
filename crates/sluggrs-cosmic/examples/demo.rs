@@ -5,14 +5,15 @@ use winit::{
 };
 
 // Embedded fonts (always available)
-const INTER_VARIABLE: &[u8] = include_bytes!("fonts/InterVariable.ttf");
-const ROBOTO_REGULAR: &[u8] = include_bytes!("fonts/Roboto-Regular.ttf");
-const ROBOTO_THIN: &[u8] = include_bytes!("fonts/Roboto-Thin.ttf");
-const ROBOTO_BOLD: &[u8] = include_bytes!("fonts/Roboto-Bold.ttf");
-const CASKAYDIA: &[u8] = include_bytes!("fonts/CaskaydiaCoveNerdFont-Regular.ttf");
-const RUNES: &[u8] = include_bytes!("fonts/EBH Runes.otf");
-const TWEMOJI_COLR: &[u8] = include_bytes!("fonts/TwemojiCOLRv0.ttf");
-const NOTO_COLRV1: &[u8] = include_bytes!("fonts/NotoColorEmoji-Regular.ttf");
+const INTER_VARIABLE: &[u8] = include_bytes!("../../../examples/fonts/InterVariable.ttf");
+const ROBOTO_REGULAR: &[u8] = include_bytes!("../../../examples/fonts/Roboto-Regular.ttf");
+const ROBOTO_THIN: &[u8] = include_bytes!("../../../examples/fonts/Roboto-Thin.ttf");
+const ROBOTO_BOLD: &[u8] = include_bytes!("../../../examples/fonts/Roboto-Bold.ttf");
+const CASKAYDIA: &[u8] =
+    include_bytes!("../../../examples/fonts/CaskaydiaCoveNerdFont-Regular.ttf");
+const RUNES: &[u8] = include_bytes!("../../../examples/fonts/EBH Runes.otf");
+const TWEMOJI_COLR: &[u8] = include_bytes!("../../../examples/fonts/TwemojiCOLRv0.ttf");
+const NOTO_COLRV1: &[u8] = include_bytes!("../../../examples/fonts/NotoColorEmoji-Regular.ttf");
 
 use sluggrs::{
     Atlas, FontKey, GlyphInstance, OutlineKey, Params, UNBOUNDED_CLIP, VariationKey, glyph_instance,
@@ -725,7 +726,7 @@ async fn init_render_state(window: Arc<Window>) -> RenderState {
     // --- Shader ---
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("slug shader"),
-        source: wgpu::ShaderSource::Wgsl(sluggrs_iced::SIMPLE_SHADER_WGSL.into()),
+        source: wgpu::ShaderSource::Wgsl(sluggrs::SIMPLE_SHADER_WGSL.into()),
     });
 
     // --- Bind group layouts ---

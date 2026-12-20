@@ -2,7 +2,7 @@
 
 use std::{hash::Hash, sync::Arc};
 
-use sluggrs::VariationKey;
+use crate::VariationKey;
 
 /// Identifies an ordered layout snapshot. Change the revision whenever any
 /// layout input or source scroll changes, including when reusing an ID.
