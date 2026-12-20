@@ -13,7 +13,7 @@
 //! physical scaling), B toggles all decorations off for an A/B against the
 //! plain path, E toggles MSAA + stem darkening.
 
-use sluggrs_iced::{
+use sluggrs_cosmic::{
     Cache, ColorMode, DecorationMode, Resolution, TextArea, TextAtlas, TextBounds, TextDecoration,
     TextRenderer, Viewport,
 };
@@ -25,11 +25,11 @@ use winit::{
     application::ApplicationHandler, event::WindowEvent, event_loop::EventLoop, window::Window,
 };
 
-const INTER_VARIABLE: &[u8] = include_bytes!("fonts/InterVariable.ttf");
-const ROBOTO_BOLD: &[u8] = include_bytes!("fonts/Roboto-Bold.ttf");
-const RUNES: &[u8] = include_bytes!("fonts/EBH Runes.otf");
-const TWEMOJI_COLR: &[u8] = include_bytes!("fonts/TwemojiCOLRv0.ttf");
-const NOTO_COLRV1: &[u8] = include_bytes!("fonts/NotoColorEmoji-Regular.ttf");
+const INTER_VARIABLE: &[u8] = include_bytes!("../../../examples/fonts/InterVariable.ttf");
+const ROBOTO_BOLD: &[u8] = include_bytes!("../../../examples/fonts/Roboto-Bold.ttf");
+const RUNES: &[u8] = include_bytes!("../../../examples/fonts/EBH Runes.otf");
+const TWEMOJI_COLR: &[u8] = include_bytes!("../../../examples/fonts/TwemojiCOLRv0.ttf");
+const NOTO_COLRV1: &[u8] = include_bytes!("../../../examples/fonts/NotoColorEmoji-Regular.ttf");
 
 fn color(r: u8, g: u8, b: u8) -> cosmic_text::Color {
     cosmic_text::Color::rgb(r, g, b)

@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping};
-use sluggrs_iced::glyph_cache::{GlyphEntry, GlyphKey, GlyphMap, NON_VECTOR_GLYPH};
+use sluggrs_cosmic::glyph_cache::{GlyphEntry, GlyphKey, GlyphMap, NON_VECTOR_GLYPH};
 
 // ---------------------------------------------------------------------------
 // Helpers

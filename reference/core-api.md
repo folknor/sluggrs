@@ -7,10 +7,11 @@ Cargo workspace:
 - `sluggrs` - the core. No production dependency on wgpu or cosmic-text. skrifa, bytemuck, rustc-hash,
   hotpath. Owns fonts, glyph preparation, the CPU atlas image, the
   frame protocol, instance construction, the WGSL and the documented GPU ABI.
-- `sluggrs-iced` - the iced adapter. wgpu 30 + hecrj cosmic-text. Owns the
-  `TextRenderer` / `TextAtlas` / `TextArea` / `Viewport` / `Cache` API,
-  the swash raster fallback, decorations (border prep, border shader,
-  ring, shadow, blur), and the wgpu objects. The iced fork depends on this.
+- `sluggrs-iced` - the neutral wgpu 30 renderer. Owns rendering, the GPU atlas
+  and viewport, decorations and raster storage. Hosts provide layout views,
+  face bytes and optional raster production.
+- `sluggrs-cosmic` - the private cosmic-text facade for the iced fork. See the
+  [renderer and facade contract](wgpu-renderer.md).
 
 GPUI depends on `sluggrs` only and owns every GPU object with its wgpu 31.
 
@@ -35,12 +36,10 @@ The default `Atlas<()>` is `Send` and can be shared through a mutex.
   values converted to 16.16 with rounding; non-finite or out-of-range values
   are an error. Empty for static faces. GPUI must supply the face's resolved
   variation settings or send the glyph to raster.
-- iced adapter: registers the resolved face per shaped glyph, keyed
-  (fontdb::ID, weight) -> FontKey, fallback faces included, wrapping the
-  cosmic `Font` as the byte owner; weight -> `wght` variation when the
-  registered face has that axis, otherwise an empty variation key;
-  FAKE_ITALIC -> synthetic_italic. The swash fallback keeps the cosmic
-  physical cache key.
+- The wgpu renderer maps its host face IDs to core `FontKey` values and
+  builds outline identity from each glyph's effective variations and
+  synthetic italic setting. The cosmic facade derives those inputs from
+  the resolved fallback face and shaping flags.
 
 ## Atlas and frame protocol
 
@@ -109,7 +108,7 @@ The default `Atlas<()>` is `Send` and can be shared through a mutex.
   descriptor selection for an instance that is actually emitted marks a
   supplement used.
 
-## iced frame sequencing (sluggrs-iced)
+## Wgpu renderer frame sequencing
 
 Per atlas (iced's main atlas and every group atlas alike), per frame:
 
@@ -135,8 +134,8 @@ Per atlas (iced's main atlas and every group atlas alike), per frame:
 6. Each renderer encodes its pending blur masks (they read the uploaded
    atlas).
 7. Draw, then trim the sealed epoch before beginning the next frame. Replay
-   retries any overflowed keys so pressure can trigger compaction even
-   in a frame where the host reused every stream.
+   retries overflowed keys for pressure accounting and then requires a fresh
+   prepare. Unavailable faces or raster images also require a fresh prepare.
 
 ## Glyph kinds and instances
 

@@ -3,7 +3,7 @@
 use std::time::Instant;
 
 use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache};
-use sluggrs_iced::{
+use sluggrs_cosmic::{
     Cache, ColorMode, Resolution, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport,
 };
 
@@ -12,7 +12,7 @@ use sluggrs_iced::{
 mod alloc;
 
 fn main() {
-    let _guard = hotpath::HotpathGuardBuilder::new("sluggrs_iced::atlas_repopulate")
+    let _guard = hotpath::HotpathGuardBuilder::new("sluggrs_cosmic::atlas_repopulate")
         .functions_limit(0)
         .build();
     let (device, queue) = device();
@@ -33,7 +33,7 @@ fn main() {
     // Bundled font only: host font discovery would make the distinct-glyph
     // count (and thus the compaction trigger) host-dependent.
     let mut db = cosmic_text::fontdb::Database::new();
-    db.load_font_data(include_bytes!("fonts/InterVariable.ttf").to_vec());
+    db.load_font_data(include_bytes!("../../../examples/fonts/InterVariable.ttf").to_vec());
     let mut font_system = FontSystem::new_with_locale_and_db("en-US".to_string(), db);
     let mut swash_cache = SwashCache::new();
     let mut set_a = buffer(&mut font_system, &distinct_text());
@@ -138,7 +138,7 @@ fn prepare(
     font_system: &mut FontSystem,
     swash_cache: &mut SwashCache,
     buffer: &Buffer,
-) -> Result<(), sluggrs_iced::PrepareError> {
+) -> Result<(), sluggrs_cosmic::PrepareError> {
     let mut encoder =
         device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
     renderer.prepare(

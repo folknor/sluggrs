@@ -8,7 +8,7 @@
 //! Run with `brokkr bench gpu`.
 
 use cosmic_text::{Attrs, Buffer, FontSystem, Metrics, Shaping};
-use sluggrs_iced::{
+use sluggrs_cosmic::{
     Cache, ColorMode, Resolution, SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer,
     Viewport,
 };

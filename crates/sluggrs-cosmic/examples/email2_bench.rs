@@ -14,7 +14,7 @@
 use std::time::Instant;
 
 use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Weight};
-use sluggrs_iced::{
+use sluggrs_cosmic::{
     Cache, ColorMode, Resolution, SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer,
     Viewport,
 };
@@ -276,7 +276,7 @@ impl Pools {
 // ---------------------------------------------------------------------------
 
 fn main() {
-    let _guard = hotpath::HotpathGuardBuilder::new("sluggrs_iced::email2_bench")
+    let _guard = hotpath::HotpathGuardBuilder::new("sluggrs_cosmic::email2_bench")
         .percentiles(&[50.0, 95.0, 99.0])
         .functions_limit(0)
         .build();
@@ -316,7 +316,7 @@ fn main() {
     }
 
     // Build cosmic_text buffers
-    let mut buffers = build_buffers(&mut harness.font_system, &messages);
+    let buffers = build_buffers(&mut harness.font_system, &messages);
     let text_areas = layout_text_areas(&buffers);
 
     // Self-reported wall, the elapsed_ms KV bench/example.lua requires.
@@ -329,12 +329,6 @@ fn main() {
         .prepare_areas(&text_areas)
         .expect("Cold prepare failed");
     let cold_us = cold_start.elapsed().as_micros();
-
-    // Clear redraw flags for warm path
-    for buf in &mut buffers {
-        buf.set_redraw(false);
-    }
-    let text_areas = layout_text_areas(&buffers);
 
     let distinct_glyphs = harness.atlas.glyph_count();
     let total_instances: usize = text_areas
@@ -564,20 +558,28 @@ impl RenderHarness {
         }
     }
 
-    fn prepare_areas(&mut self, areas: &[TextArea]) -> Result<(), sluggrs_iced::PrepareError> {
+    fn prepare_areas(&mut self, areas: &[TextArea]) -> Result<(), sluggrs_cosmic::PrepareError> {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
 
-        self.renderer.prepare(
+        self.renderer.prepare_with_identities(
             &self.device,
             &self.queue,
             &mut encoder,
             &mut self.font_system,
             &mut self.atlas,
             &self.viewport,
-            areas.iter().copied(),
+            areas.iter().copied().enumerate().map(|(index, area)| {
+                // The fixtures keep each message layout immutable.
+                let identity = sluggrs_cosmic::SourceIdentity {
+                    source_id: index as u64,
+                    revision: 0,
+                };
+                (area, Some(identity))
+            }),
             &mut self.swash_cache,
+            |_| 0.0,
         )
     }
 

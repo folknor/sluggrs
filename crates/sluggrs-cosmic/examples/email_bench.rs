@@ -11,7 +11,7 @@
 use std::time::Instant;
 
 use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Weight};
-use sluggrs_iced::{
+use sluggrs_cosmic::{
     Cache, ColorMode, Resolution, SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer,
     Viewport,
 };
@@ -220,7 +220,7 @@ const EMAILS: &[EmailMessage] = &[
 // -- Main --------------------------------------------------------------------
 
 fn main() {
-    let _guard = hotpath::HotpathGuardBuilder::new("sluggrs_iced::email_bench")
+    let _guard = hotpath::HotpathGuardBuilder::new("sluggrs_cosmic::email_bench")
         .percentiles(&[50.0, 95.0, 99.0])
         .functions_limit(0)
         .build();
@@ -229,7 +229,7 @@ fn main() {
     let mut harness = RenderHarness::new(&device, &queue);
 
     // Build all email buffers (shape once, reuse across phases)
-    let mut buffers = build_email_buffers(&mut harness.font_system);
+    let buffers = build_email_buffers(&mut harness.font_system);
     let text_areas = layout_text_areas(&buffers);
 
     // Self-reported wall, the elapsed_ms KV bench/example.lua requires.
@@ -239,17 +239,9 @@ fn main() {
     // -- Cold prepare: all caches empty --
     let cold_start = Instant::now();
     harness
-        .prepare_areas(&text_areas)
+        .prepare_areas(&text_areas, false)
         .expect("Cold prepare failed");
     let cold_us = cold_start.elapsed().as_micros();
-
-    // Clear redraw flags after cold prepare, simulating iced's post-render behavior.
-    // This allows the retained cache to detect unchanged buffers on warm iterations.
-    for buf in &mut buffers {
-        buf.set_redraw(false);
-    }
-    // Rebuild text_areas with the same (now redraw=false) buffers
-    let text_areas = layout_text_areas(&buffers);
 
     let distinct_glyphs = harness.atlas.glyph_count();
     let total_instances: usize = text_areas
@@ -267,7 +259,7 @@ fn main() {
     let warm_start = Instant::now();
     for _ in 0..warm_iterations {
         harness
-            .prepare_areas(&text_areas)
+            .prepare_areas(&text_areas, false)
             .expect("Warm prepare failed");
     }
     let warm_avg_us = warm_start.elapsed().as_micros() / warm_iterations as u128;
@@ -300,7 +292,7 @@ fn main() {
             })
             .collect();
         harness
-            .prepare_areas(&scroll_areas)
+            .prepare_areas(&scroll_areas, i % 5 == 0)
             .expect("Scroll prepare failed");
     }
     let scroll_avg_us = scroll_start.elapsed().as_micros() / scroll_iterations as u128;
@@ -563,20 +555,32 @@ impl RenderHarness {
         }
     }
 
-    fn prepare_areas(&mut self, areas: &[TextArea]) -> Result<(), sluggrs_iced::PrepareError> {
+    fn prepare_areas(
+        &mut self,
+        areas: &[TextArea],
+        replaced_last: bool,
+    ) -> Result<(), sluggrs_cosmic::PrepareError> {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
 
-        self.renderer.prepare(
+        self.renderer.prepare_with_identities(
             &self.device,
             &self.queue,
             &mut encoder,
             &mut self.font_system,
             &mut self.atlas,
             &self.viewport,
-            areas.iter().copied(),
+            areas.iter().copied().enumerate().map(|(index, area)| {
+                // The fixtures keep each message layout immutable.
+                let identity = sluggrs_cosmic::SourceIdentity {
+                    source_id: index as u64,
+                    revision: u64::from(replaced_last && index + 1 == areas.len()),
+                };
+                (area, Some(identity))
+            }),
             &mut self.swash_cache,
+            |_| 0.0,
         )
     }
 

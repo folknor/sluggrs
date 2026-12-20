@@ -1,17 +1,12 @@
-use std::sync::Arc;
-
 use rustc_hash::FxHashMap;
-use skrifa::MetadataProvider;
-use sluggrs::{
-    Atlas, BlobCacheStats, ColorEntry, FontKey, OutlineKey, Resolved, SupplementKind, VariationKey,
-};
+use sluggrs::{Atlas, BlobCacheStats, FontKey, OutlineKey, Resolved, SupplementKind};
 use wgpu::{
     BindGroup, Buffer, CommandEncoder, DepthStencilState, Device, MultisampleState, Queue,
     RenderPass, RenderPipeline, TextureFormat,
 };
 
-use crate::glyph_cache::{COLOR_VECTOR_GLYPH, GlyphEntry, GlyphKey, NON_VECTOR_GLYPH};
 use crate::gpu_cache::Cache;
+use crate::input::{Face, RasterStamp, TextHost};
 use crate::raster_text::{NonVectorGlyph, RasterState, RasterVertex};
 use crate::text_renderer::{BorderCapacity as BorderRequirement, TextRenderer};
 use crate::types::ColorMode;
@@ -32,14 +27,6 @@ impl BorderCapacity {
     }
 }
 
-struct CosmicFont(Arc<cosmic_text::Font>);
-
-impl AsRef<[u8]> for CosmicFont {
-    fn as_ref(&self) -> &[u8] {
-        self.0.data()
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FrameState {
     Closed,
@@ -48,7 +35,7 @@ enum FrameState {
     Sealed,
 }
 
-pub struct TextAtlas {
+pub struct TextAtlas<K = ()> {
     cache: Cache,
     device: Device,
     glyph_buffer: Buffer,
@@ -64,13 +51,12 @@ pub struct TextAtlas {
     buffer_capacity: u32,
     allocation_revision: u64,
     uploaded_bytes: u64,
-    fonts: FxHashMap<(cosmic_text::fontdb::ID, u16), (FontKey, VariationKey)>,
-    keys: FxHashMap<GlyphKey, Option<OutlineKey>>,
-    raster: Option<RasterState>,
-    swash_cache: cosmic_text::SwashCache,
+    fonts: FxHashMap<u64, FontKey>,
+    raster: Option<RasterState<K>>,
+    raster_stamp: Option<RasterStamp>,
 }
 
-impl TextAtlas {
+impl<K: Clone + Eq + std::hash::Hash> TextAtlas<K> {
     pub fn new(device: &Device, queue: &Queue, cache: &Cache, format: TextureFormat) -> Self {
         Self::with_color_mode(device, queue, cache, format, ColorMode::Accurate)
     }
@@ -131,9 +117,8 @@ impl TextAtlas {
             allocation_revision: 0,
             uploaded_bytes: 0,
             fonts: FxHashMap::default(),
-            keys: FxHashMap::default(),
             raster: None,
-            swash_cache: cosmic_text::SwashCache::new(),
+            raster_stamp: None,
         }
     }
 
@@ -164,89 +149,45 @@ impl TextAtlas {
         self.core.id()
     }
 
-    pub(crate) fn glyph_mark_used(&mut self, key: &GlyphKey) -> Option<GlyphEntry> {
-        match self.keys.get(key)? {
-            Some(key) => self.core.mark_used(key).map(adapter_entry),
-            None => Some(NON_VECTOR_GLYPH),
+    pub(crate) fn mark_used(&mut self, key: &OutlineKey) -> bool {
+        self.core.mark_used(key).is_some()
+    }
+
+    pub(crate) fn font_key(&self, id: u64) -> Option<FontKey> {
+        self.fonts.get(&id).copied()
+    }
+
+    pub(crate) fn register_face(&mut self, id: u64, face: Face) -> Option<FontKey> {
+        let key = FontKey(self.fonts.len() as u64);
+        self.core.register_font(key, face.bytes, face.index).ok()?;
+        self.fonts.insert(id, key);
+        Some(key)
+    }
+
+    pub(crate) fn resolve(&mut self, key: &OutlineKey) -> Resolved {
+        self.core.resolve(key)
+    }
+
+    pub fn set_raster_stamp(&mut self, stamp: Option<RasterStamp>) {
+        if self.raster_stamp != stamp {
+            self.raster_stamp = stamp;
+            if let Some(raster) = &mut self.raster {
+                raster.reset();
+            }
         }
     }
 
-    pub(crate) fn glyph(&self, key: &GlyphKey) -> Option<GlyphEntry> {
-        match self.keys.get(key)? {
-            Some(key) => self.core.get(key).map(adapter_entry),
-            None => Some(NON_VECTOR_GLYPH),
-        }
+    pub fn raster_stamp(&self) -> Option<RasterStamp> {
+        self.raster_stamp
     }
 
-    fn register_outline_key(
-        &mut self,
-        font_system: &mut cosmic_text::FontSystem,
-        key: GlyphKey,
-    ) -> Option<OutlineKey> {
-        let font_ref = (key.font_id, key.font_weight);
-        let (font, variations) = if let Some(registered) = self.fonts.get(&font_ref) {
-            registered.clone()
-        } else {
-            let index = font_system
-                .db()
-                .face(key.font_id)
-                .map_or(0, |face| face.index);
-            let font = font_system.get_font(key.font_id, cosmic_text::Weight(key.font_weight))?;
-            let axis = skrifa::Tag::new(b"wght");
-            let face = skrifa::FontRef::from_index(font.data(), index).ok()?;
-            let variations = if face.axes().get_by_tag(axis).is_some() {
-                VariationKey::new(&[(axis, f32::from(key.font_weight))]).ok()?
-            } else {
-                VariationKey::default()
-            };
-            let id = FontKey(self.fonts.len() as u64);
-            self.core
-                .register_font(id, Arc::new(CosmicFont(font)), index)
-                .ok()?;
-            self.fonts.insert(font_ref, (id, variations.clone()));
-            (id, variations)
-        };
-        OutlineKey::new(
-            font,
-            u32::from(key.glyph_id),
-            variations,
-            key.cache_key_flags
-                .contains(cosmic_text::CacheKeyFlags::FAKE_ITALIC),
-        )
-    }
-
-    pub(crate) fn resolve_glyph(
-        &mut self,
-        font_system: &mut cosmic_text::FontSystem,
-        key: GlyphKey,
-    ) -> bool {
-        let outline = if let Some(outline) = self.keys.get(&key) {
-            outline.clone()
-        } else {
-            let outline = self.register_outline_key(font_system, key);
-            self.keys.insert(key, outline.clone());
-            outline
-        };
-        outline.is_some_and(|outline| matches!(self.core.resolve(&outline), Resolved::Overflow))
-    }
-
-    pub(crate) fn retry_overflow(&mut self, key: &GlyphKey) -> bool {
-        self.keys
-            .get(key)
-            .and_then(Option::as_ref)
-            .is_some_and(|outline| matches!(self.core.resolve(outline), Resolved::Overflow))
-    }
-
-    pub(crate) fn plan_borders(&mut self, requirements: FxHashMap<GlyphKey, BorderRequirement>) {
+    pub(crate) fn plan_borders(&mut self, requirements: FxHashMap<OutlineKey, BorderRequirement>) {
         for (key, capacity) in requirements {
-            self.resolve_border_glyph(key, capacity.ppem, capacity.radius_units);
+            self.resolve_border_glyph(&key, capacity.ppem, capacity.radius_units);
         }
     }
 
-    fn resolve_border_glyph(&mut self, key: GlyphKey, mut ppem: f32, mut radius_units: f32) {
-        let Some(Some(key)) = self.keys.get(&key) else {
-            return;
-        };
+    fn resolve_border_glyph(&mut self, key: &OutlineKey, mut ppem: f32, mut radius_units: f32) {
         let Some(owner) = self.core.mono_owner(key) else {
             return;
         };
@@ -286,12 +227,12 @@ impl TextAtlas {
 
     pub(crate) fn border_descriptor(
         &mut self,
-        key: &GlyphKey,
+        key: &OutlineKey,
         ppem: f32,
         radius_px: f32,
         units_per_em: f32,
     ) -> Option<u32> {
-        let owner = self.core.mono_owner(self.keys.get(key)?.as_ref()?)?;
+        let owner = self.core.mono_owner(key)?;
         let descriptor = self.core.supplement(&owner, BORDER)?;
         if descriptor
             .capacity
@@ -303,13 +244,6 @@ impl TextAtlas {
                 .map(|used| used.offset);
         }
         None
-    }
-
-    pub(crate) fn color_glyph(&self, key: &GlyphKey) -> Option<&ColorEntry> {
-        match self.core.get(self.keys.get(key)?.as_ref()?)? {
-            Resolved::Color(entry) => Some(entry),
-            _ => None,
-        }
     }
 
     pub(crate) fn bind_group(&self) -> &BindGroup {
@@ -371,13 +305,15 @@ impl TextAtlas {
     /// Plan decorations across all recorded and replayed streams, upload the
     /// sealed atlas, and encode their blur passes. Submit the encoder before
     /// drawing. Supply each participating renderer exactly once.
-    pub fn finish_frame<'r>(
+    pub fn finish_frame<'r, T: 'r>(
         &mut self,
         device: &Device,
         queue: &Queue,
         encoder: &mut CommandEncoder,
-        renderers: impl IntoIterator<Item = &'r mut TextRenderer>,
-    ) {
+        renderers: impl IntoIterator<Item = &'r mut TextRenderer<T, K>>,
+    ) where
+        K: 'r,
+    {
         let frame = self.collecting_frame();
         let mut renderers: Vec<_> = renderers.into_iter().collect();
         assert_eq!(
@@ -393,7 +329,7 @@ impl TextAtlas {
         );
         let mut requirements = FxHashMap::default();
         for renderer in &renderers {
-            renderer.border_requirements(self, &mut requirements);
+            renderer.border_requirements(&mut requirements);
         }
         self.plan_borders(requirements);
         for renderer in &mut renderers {
@@ -418,10 +354,7 @@ impl TextAtlas {
             }
             FrameState::Sealed => {}
         }
-        if self.core.compact_if_needed() {
-            self.keys
-                .retain(|_, key| key.as_ref().is_some_and(|key| self.core.get(key).is_some()));
-        }
+        self.core.compact_if_needed();
         self.frame_state = FrameState::Closed;
         if let Some(raster) = &mut self.raster {
             raster.trim();
@@ -493,18 +426,29 @@ impl TextAtlas {
     pub(crate) fn rasterize_glyphs(
         &mut self,
         queue: &Queue,
-        font_system: &mut cosmic_text::FontSystem,
-        glyphs: &[NonVectorGlyph],
+        host: &mut impl TextHost<ImageKey = K>,
+        glyphs: &[NonVectorGlyph<K>],
         scroll: [f32; 2],
-    ) -> Vec<RasterVertex> {
+    ) -> (Vec<RasterVertex>, Vec<K>, bool) {
         if glyphs.is_empty() {
-            return Vec::new();
+            return (Vec::new(), Vec::new(), false);
         }
-        let raster = match &mut self.raster {
-            Some(r) => r,
-            None => return Vec::new(),
-        };
-        raster.rasterize_glyphs(queue, font_system, &mut self.swash_cache, glyphs, scroll)
+        match &mut self.raster {
+            Some(raster) => raster.rasterize_glyphs(queue, host, glyphs, scroll),
+            None => (Vec::new(), Vec::new(), false),
+        }
+    }
+
+    pub(crate) fn raster_generation(&self) -> Option<u64> {
+        self.raster.as_ref().map(RasterState::generation)
+    }
+
+    pub(crate) fn mark_raster_used(&mut self, keys: &[K]) -> bool {
+        keys.is_empty()
+            || self
+                .raster
+                .as_mut()
+                .is_some_and(|raster| raster.mark_used(keys))
     }
 
     pub(crate) fn raster_bind_group(&self) -> Option<&BindGroup> {
@@ -556,14 +500,6 @@ impl TextAtlas {
             depth_stencil,
             fill_owning,
         )
-    }
-}
-
-fn adapter_entry(entry: &Resolved) -> GlyphEntry {
-    match entry {
-        Resolved::Mono(entry) => *entry,
-        Resolved::Color(_) => COLOR_VECTOR_GLYPH,
-        Resolved::NotVector | Resolved::Overflow => NON_VECTOR_GLYPH,
     }
 }
 

@@ -3,7 +3,7 @@
 // anything holding a wgpu resource (e.g. `gpu_cache::Inner: Send`) overflows.
 #![recursion_limit = "256"]
 
-// Public API modules - stable interface matching cryoglyph
+// Public modules for the neutral wgpu renderer
 pub mod gpu_cache;
 pub mod text_atlas;
 pub mod text_renderer;
@@ -15,14 +15,17 @@ pub mod viewport;
 // may change.
 pub(crate) mod blur;
 pub mod border;
-pub mod glyph_cache;
+pub mod input;
 pub(crate) mod raster_text;
 
 pub use sluggrs::{GlyphInstance, SIMPLE_SHADER_WGSL, band, outline, prep, prepare};
 
-// Public API - matches cryoglyph's interface for iced integration
-pub use glyph_cache::GlyphKey;
+// Public renderer and host input types
 pub use gpu_cache::Cache;
+pub use input::{
+    Color, Face, FontBytes, Glyph, RasterImage, RasterPlacement, RasterResult, RasterStamp, Run,
+    SourceIdentity, TextHost,
+};
 #[doc(hidden)]
 pub use sluggrs::BlobCacheStats;
 pub use text_atlas::TextAtlas;
@@ -32,9 +35,6 @@ pub use types::{
     TextBounds, TextDecoration, validate_decorations,
 };
 pub use viewport::Viewport;
-
-// Re-export cosmic_text types that iced's text.rs uses via cryoglyph
-pub use cosmic_text::{self, Buffer, CacheKey, Color, FontSystem, SwashCache};
 
 // Shader sources
 pub(crate) const BLUR_SHADER_WGSL: &str = include_str!("blur_shader.wgsl");

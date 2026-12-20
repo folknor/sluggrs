@@ -3,7 +3,7 @@
 use std::time::Instant;
 
 use cosmic_text::{Attrs, Buffer, FontSystem, Metrics, Shaping};
-use sluggrs_iced::{
+use sluggrs_cosmic::{
     Cache, Color, ColorMode, Resolution, SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer,
     Viewport,
 };
@@ -18,7 +18,7 @@ const WARM_FRAMES: u32 = 50;
 mod alloc;
 
 fn main() {
-    let _guard = hotpath::HotpathGuardBuilder::new("sluggrs_iced::shared_buffer_bench")
+    let _guard = hotpath::HotpathGuardBuilder::new("sluggrs_cosmic::shared_buffer_bench")
         .percentiles(&[50.0, 95.0, 99.0])
         .functions_limit(0)
         .build();
@@ -76,8 +76,6 @@ fn main() {
     );
     let cold_prepare_us = cold_start.elapsed().as_micros();
 
-    buffer.set_redraw(false);
-    let areas = make_areas(&buffer, bounds);
     let mut total_direct = 0usize;
     let warm_start = Instant::now();
     for _ in 0..WARM_FRAMES {
@@ -105,7 +103,6 @@ fn main() {
     eprintln!("cold_prepare_us={cold_prepare_us}");
     eprintln!("warm_prepare_avg_us={warm_prepare_avg_us}");
     eprintln!("direct_hits={}", stats.direct_hits);
-    eprintln!("reculls={}", stats.reculls);
     eprintln!("misses={}", stats.misses);
 }
 
@@ -135,15 +132,24 @@ fn prepare(
     let mut encoder =
         device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
     renderer
-        .prepare(
+        .prepare_with_identities(
             device,
             queue,
             &mut encoder,
             font_system,
             atlas,
             viewport,
-            areas.iter().copied(),
+            areas.iter().copied().map(|area| {
+                (
+                    area,
+                    Some(sluggrs_cosmic::SourceIdentity {
+                        source_id: 0,
+                        revision: 0,
+                    }),
+                )
+            }),
             swash_cache,
+            |_| 0.0,
         )
         .expect("prepare should succeed");
 }

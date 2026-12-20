@@ -7,7 +7,7 @@
 //!     cargo test --test atlas_lifecycle_test -- --ignored --nocapture
 
 use cosmic_text::{Attrs, Buffer, FontSystem, Metrics, Shaping};
-use sluggrs_iced::{
+use sluggrs_cosmic::{
     Cache, ColorMode, RenderError, Resolution, SwashCache, TextArea, TextAtlas, TextBounds,
     TextRenderer, Viewport,
 };
@@ -100,7 +100,7 @@ impl TestHarness {
     /// Prepare a text area containing the given string. Returns Ok(()) on success.
     /// This drives glyph extraction, outline preparation, and atlas upload
     /// through the public TextRenderer::prepare path.
-    fn prepare_text(&mut self, text: &str) -> Result<(), sluggrs_iced::PrepareError> {
+    fn prepare_text(&mut self, text: &str) -> Result<(), sluggrs_cosmic::PrepareError> {
         let metrics = Metrics::new(24.0, 30.0);
         let mut buffer = Buffer::new(&mut self.font_system, metrics);
         buffer.set_text(text, &Attrs::new(), Shaping::Advanced, None);
@@ -178,11 +178,11 @@ impl TestHarness {
 #[test]
 #[ignore = "Requires GPU or software renderer (wgpu adapter)"]
 fn explicit_frame_plans_shared_borders_and_replays_cached_streams() {
-    use sluggrs_iced::TextDecoration;
+    use sluggrs_cosmic::TextDecoration;
 
     let mut h = TestHarness::with_bundled_fonts(
         131_072,
-        &[include_bytes!("../examples/fonts/InterVariable.ttf")],
+        &[include_bytes!("../../../examples/fonts/InterVariable.ttf")],
     );
     let mut second = TextRenderer::new(
         &mut h.atlas,
@@ -285,7 +285,7 @@ fn explicit_frame_plans_shared_borders_and_replays_cached_streams() {
 fn render_rejects_different_atlas_and_accepts_constructor_atlas() {
     let mut h = TestHarness::with_bundled_fonts(
         131_072,
-        &[include_bytes!("../examples/fonts/InterVariable.ttf")],
+        &[include_bytes!("../../../examples/fonts/InterVariable.ttf")],
     );
     h.prepare_text("paired vector text")
         .expect("prepare with atlas A should succeed");
@@ -310,7 +310,7 @@ fn render_rejects_different_atlas_and_accepts_constructor_atlas() {
 fn prepare_rejects_different_atlas_than_constructor() {
     let mut h = TestHarness::with_bundled_fonts(
         131_072,
-        &[include_bytes!("../examples/fonts/InterVariable.ttf")],
+        &[include_bytes!("../../../examples/fonts/InterVariable.ttf")],
     );
     let mut atlas_b = TextAtlas::with_initial_buffer_capacity(
         &h.device,
@@ -709,8 +709,8 @@ fn colr_v0_glyphs_restore_from_blob_cache_after_compaction() {
     let mut h = TestHarness::with_bundled_fonts(
         256,
         &[
-            include_bytes!("../examples/fonts/InterVariable.ttf"),
-            include_bytes!("../examples/fonts/TwemojiCOLRv0.ttf"),
+            include_bytes!("../../../examples/fonts/InterVariable.ttf"),
+            include_bytes!("../../../examples/fonts/TwemojiCOLRv0.ttf"),
         ],
     );
 

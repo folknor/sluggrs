@@ -33,7 +33,7 @@ pub struct TextBounds {
 /// after all per-area vector decoration and fill draws.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TextDecoration {
-    pub color: cosmic_text::Color,
+    pub color: crate::input::Color,
     /// Dilation radius in logical pixels. Zero is meaningful: it gives an
     /// undilated copy of the glyph, which is what a plain drop shadow is.
     /// Negative (erosion) is not supported and drops the decoration.
@@ -203,7 +203,7 @@ pub(crate) fn validate_physical(decorations: &[PhysicalDecoration]) -> Result<()
 impl TextDecoration {
     /// A plain outline: dilation with no offset, the shipped border shape.
     /// Painted under the fill, so an opaque fill hides its interior.
-    pub fn outline(color: cosmic_text::Color, width: f32) -> Self {
+    pub fn outline(color: crate::input::Color, width: f32) -> Self {
         Self {
             color,
             spread: width,
@@ -214,7 +214,7 @@ impl TextDecoration {
     }
 
     /// A hard drop shadow: the glyph shape translated, undilated.
-    pub fn shadow(color: cosmic_text::Color, dx: f32, dy: f32) -> Self {
+    pub fn shadow(color: crate::input::Color, dx: f32, dy: f32) -> Self {
         Self {
             color,
             spread: 0.0,
@@ -229,7 +229,7 @@ impl TextDecoration {
     ///
     /// This is a convolution of the area's whole glyph mask, so touching
     /// glyphs blur together and counters haze shut, exactly as in a browser.
-    pub fn blurred_shadow(color: cosmic_text::Color, dx: f32, dy: f32, sigma: f32) -> Self {
+    pub fn blurred_shadow(color: crate::input::Color, dx: f32, dy: f32, sigma: f32) -> Self {
         Self {
             color,
             spread: 0.0,
@@ -243,7 +243,7 @@ impl TextDecoration {
     /// are emitted as disjoint regions by one draw. Pair with a transparent
     /// fill color for hollow text, or a translucent one to see the backdrop
     /// through the counter while the ring stays solid.
-    pub fn ring(color: cosmic_text::Color, width: f32) -> Self {
+    pub fn ring(color: crate::input::Color, width: f32) -> Self {
         Self {
             color,
             spread: width,
@@ -366,17 +366,18 @@ impl Default for TextBounds {
 /// Decoration ORDER IS BACK-TO-FRONT, matching CSS `text-shadow`: the first
 /// entry paints on top of later ones, and all of them paint under the fill.
 #[derive(Clone, Copy)]
-pub struct TextArea<'a> {
-    pub buffer: &'a cosmic_text::Buffer,
+pub struct TextArea<'a, S: ?Sized> {
+    pub source: &'a S,
+    pub identity: Option<crate::input::SourceIdentity>,
     pub left: f32,
     pub top: f32,
     pub scale: f32,
     pub bounds: TextBounds,
-    pub default_color: cosmic_text::Color,
+    pub default_color: crate::input::Color,
     pub decorations: &'a [TextDecoration],
 }
 
-impl TextArea<'_> {
+impl<S: ?Sized> TextArea<'_, S> {
     /// Resolve every drawable decoration to physical pixels, in input order,
     /// and check the resolved list against what the renderer can draw.
     pub(crate) fn physical_decorations(&self) -> Result<Vec<PhysicalDecoration>, DecorationError> {
@@ -532,8 +533,8 @@ mod tests {
         assert_ne!(ColorMode::Accurate, ColorMode::Web);
     }
 
-    fn white() -> cosmic_text::Color {
-        cosmic_text::Color::rgb(255, 255, 255)
+    fn white() -> crate::input::Color {
+        crate::input::Color::rgb(255, 255, 255)
     }
 
     #[test]

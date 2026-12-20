@@ -7,7 +7,7 @@
 //!     cargo test --test prepare_behavior_test -- --ignored --nocapture
 
 use cosmic_text::{Attrs, Buffer, FontSystem, Metrics, Shaping};
-use sluggrs_iced::{
+use sluggrs_cosmic::{
     Cache, Color, ColorMode, Resolution, SwashCache, TextArea, TextAtlas, TextBounds,
     TextDecoration, TextRenderer, Viewport,
 };
@@ -87,7 +87,7 @@ impl TestHarness {
         &mut self,
         buffer: &Buffer,
         bounds: TextBounds,
-    ) -> Result<(), sluggrs_iced::PrepareError> {
+    ) -> Result<(), sluggrs_cosmic::PrepareError> {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
@@ -115,7 +115,7 @@ impl TestHarness {
     }
 
     /// Run prepare() with default (full-viewport) bounds.
-    fn prepare_text(&mut self, text: &str) -> Result<(), sluggrs_iced::PrepareError> {
+    fn prepare_text(&mut self, text: &str) -> Result<(), sluggrs_cosmic::PrepareError> {
         let buffer = self.make_buffer(text);
         self.prepare_with_bounds(
             &buffer,
@@ -133,7 +133,7 @@ impl TestHarness {
         &mut self,
         text: &str,
         metadata_to_depth: impl FnMut(usize) -> f32,
-    ) -> Result<(), sluggrs_iced::PrepareError> {
+    ) -> Result<(), sluggrs_cosmic::PrepareError> {
         let buffer = self.make_buffer(text);
         let mut encoder = self
             .device
@@ -305,7 +305,7 @@ fn prepare_shared_buffer_frame(
     buffer: &cosmic_text::Buffer,
     left_a: f32,
     left_b: f32,
-) -> Vec<sluggrs_iced::GlyphInstance> {
+) -> Vec<sluggrs_cosmic::GlyphInstance> {
     let mut encoder = h
         .device
         .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
@@ -418,8 +418,8 @@ fn scrolled_content_reappears_after_cache_hit() {
 }
 
 fn assert_instances_equal(
-    actual: &[sluggrs_iced::GlyphInstance],
-    expected: &[sluggrs_iced::GlyphInstance],
+    actual: &[sluggrs_cosmic::GlyphInstance],
+    expected: &[sluggrs_cosmic::GlyphInstance],
 ) {
     assert_eq!(actual.len(), expected.len());
     for (actual, expected) in actual.iter().zip(expected) {
@@ -435,20 +435,30 @@ fn assert_instances_equal(
 fn prepare_areas<'a>(
     h: &mut TestHarness,
     areas: impl IntoIterator<Item = TextArea<'a>>,
-) -> Vec<sluggrs_iced::GlyphInstance> {
+) -> Vec<sluggrs_cosmic::GlyphInstance> {
     let mut encoder = h
         .device
         .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
     h.renderer
-        .prepare(
+        .prepare_with_identities(
             &h.device,
             &h.queue,
             &mut encoder,
             &mut h.font_system,
             &mut h.atlas,
             &h.viewport,
-            areas,
+            areas.into_iter().map(|area| {
+                // Each caller uses one immutable layout across its frames.
+                (
+                    area,
+                    Some(sluggrs_cosmic::SourceIdentity {
+                        source_id: 0,
+                        revision: 0,
+                    }),
+                )
+            }),
             &mut h.swash_cache,
+            |_| 0.0,
         )
         .expect("prepare should succeed");
     h.renderer.prepared_instances().to_vec()
@@ -485,27 +495,24 @@ fn shared_buffer_distinct_placements_become_direct_hits() {
     let first = prepare_areas(&mut h, [area(0.0), area(100.0)]);
     assert_eq!(
         h.renderer.last_prepare_stats(),
-        sluggrs_iced::text_renderer::PrepareStats {
+        sluggrs_cosmic::text_renderer::PrepareStats {
             direct_hits: 0,
-            reculls: 0,
             misses: 2,
         }
     );
     let second = prepare_areas(&mut h, [area(0.0), area(100.0)]);
     assert_eq!(
         h.renderer.last_prepare_stats(),
-        sluggrs_iced::text_renderer::PrepareStats {
+        sluggrs_cosmic::text_renderer::PrepareStats {
             direct_hits: 2,
-            reculls: 0,
             misses: 0,
         }
     );
     let third = prepare_areas(&mut h, [area(0.0), area(100.0)]);
     assert_eq!(
         h.renderer.last_prepare_stats(),
-        sluggrs_iced::text_renderer::PrepareStats {
+        sluggrs_cosmic::text_renderer::PrepareStats {
             direct_hits: 2,
-            reculls: 0,
             misses: 0,
         }
     );
@@ -515,7 +522,7 @@ fn shared_buffer_distinct_placements_become_direct_hits() {
 
 #[test]
 #[ignore = "Requires GPU or software renderer (wgpu adapter)"]
-fn shared_buffer_order_swap_converges_after_recull() {
+fn shared_buffer_order_swap_keeps_submission_order() {
     let mut h = TestHarness::new();
     let mut buffer = h.make_buffer("AB");
     buffer.set_redraw(false);
@@ -535,9 +542,8 @@ fn shared_buffer_order_swap_converges_after_recull() {
     let half = cold.len() / 2;
 
     // Swapping the input order must swap the emitted groups: the first half
-    // of the swapped frame is the @100 area (cold first half shifted +100,
-    // via re-cull, so the x compare needs a rounding tolerance), the second
-    // half is the @0 area.
+    // of the swapped frame is the @100 area and the second half is the
+    // @0 area.
     let swapped = prepare_areas(&mut h, [area(100.0), area(0.0)]);
     assert_eq!(swapped.len(), cold.len());
     assert_instances_shifted(&swapped[..half], &cold[..half], 100.0);
@@ -546,9 +552,8 @@ fn shared_buffer_order_swap_converges_after_recull() {
     prepare_areas(&mut h, [area(100.0), area(0.0)]);
     assert_eq!(
         h.renderer.last_prepare_stats(),
-        sluggrs_iced::text_renderer::PrepareStats {
+        sluggrs_cosmic::text_renderer::PrepareStats {
             direct_hits: 2,
-            reculls: 0,
             misses: 0,
         }
     );
@@ -575,21 +580,18 @@ fn shared_buffer_shrink_grow_discards_stale_occurrences() {
     prepare_areas(&mut h, [area(0.0), area(100.0)]);
     assert_eq!(
         h.renderer.last_prepare_stats(),
-        sluggrs_iced::text_renderer::PrepareStats {
+        sluggrs_cosmic::text_renderer::PrepareStats {
             direct_hits: 1,
-            reculls: 0,
             misses: 1,
         }
     );
 }
 
 /// Like `assert_instances_equal`, but expects `actual` to be `expected`
-/// shifted by `dx` along x. The shift can come through the re-cull path,
-/// whose addition order differs from a fresh build, so x compares with a
-/// rounding tolerance; everything else must be exact.
+/// shifted by `dx` along x. Allow for floating-point rounding in x.
 fn assert_instances_shifted(
-    actual: &[sluggrs_iced::GlyphInstance],
-    expected: &[sluggrs_iced::GlyphInstance],
+    actual: &[sluggrs_cosmic::GlyphInstance],
+    expected: &[sluggrs_cosmic::GlyphInstance],
     dx: f32,
 ) {
     assert_eq!(actual.len(), expected.len());
@@ -610,7 +612,7 @@ fn assert_instances_shifted(
 /// assertions (e.g. that per-area colors actually differ).
 fn assert_validity_variants_become_direct_hits(
     mut make_areas: impl FnMut(&cosmic_text::Buffer) -> [TextArea<'_>; 2],
-) -> Vec<sluggrs_iced::GlyphInstance> {
+) -> Vec<sluggrs_cosmic::GlyphInstance> {
     let mut h = TestHarness::new();
     let mut buffer = h.make_buffer("AB");
     buffer.set_redraw(false);
@@ -618,9 +620,8 @@ fn assert_validity_variants_become_direct_hits(
     let second = prepare_areas(&mut h, make_areas(&buffer));
     assert_eq!(
         h.renderer.last_prepare_stats(),
-        sluggrs_iced::text_renderer::PrepareStats {
+        sluggrs_cosmic::text_renderer::PrepareStats {
             direct_hits: 2,
-            reculls: 0,
             misses: 0,
         }
     );
@@ -787,7 +788,7 @@ fn removing_decorations_on_a_cache_hit_still_draws_the_text() {
 /// envelope, so the cached candidate set must be re-selected.
 #[test]
 #[ignore = "Requires GPU or software renderer (wgpu adapter)"]
-fn shadow_offset_change_reculls() {
+fn shadow_offset_change_reculls_retained_glyphs() {
     let mut h = TestHarness::new();
     let mut buffer = h.make_buffer("Shadowed");
     buffer.set_redraw(false);
@@ -796,7 +797,12 @@ fn shadow_offset_change_reculls() {
         left: 20.0,
         top: 20.0,
         scale: 1.0,
-        bounds: full_bounds(),
+        bounds: TextBounds {
+            left: 0,
+            top: 0,
+            right: 15,
+            bottom: 600,
+        },
         default_color: Color::rgb(255, 255, 255),
         decorations,
     };
@@ -804,18 +810,19 @@ fn shadow_offset_change_reculls() {
     let near: &'static [TextDecoration] =
         Box::leak(Box::new([TextDecoration::shadow(black, 2.0, 2.0)]));
     let far: &'static [TextDecoration] =
-        Box::leak(Box::new([TextDecoration::shadow(black, 9.0, 9.0)]));
-    prepare_areas(&mut h, [area(near)]);
-    prepare_areas(&mut h, [area(far)]);
-    assert_eq!(h.renderer.last_prepare_stats().reculls, 1);
+        Box::leak(Box::new([TextDecoration::shadow(black, -14.0, 9.0)]));
+    let near = prepare_areas(&mut h, [area(near)]);
+    let far = prepare_areas(&mut h, [area(far)]);
+    assert!(near.is_empty());
+    assert!(far.len() > near.len());
+    assert_eq!(h.renderer.last_prepare_stats().direct_hits, 1);
 }
 
 /// Two shadows of equal magnitude pointing opposite ways have DIFFERENT
-/// envelopes, so swapping one for the other cannot be a direct hit even
-/// though the maximum reach is unchanged.
+/// envelopes even though the maximum reach is unchanged.
 #[test]
 #[ignore = "Requires GPU or software renderer (wgpu adapter)"]
-fn flipping_shadow_direction_is_not_a_direct_hit() {
+fn flipping_shadow_direction_reculls_retained_glyphs() {
     let mut h = TestHarness::new();
     let mut buffer = h.make_buffer("Shadowed");
     buffer.set_redraw(false);
@@ -824,27 +831,30 @@ fn flipping_shadow_direction_is_not_a_direct_hit() {
         left: 20.0,
         top: 20.0,
         scale: 1.0,
-        bounds: full_bounds(),
+        bounds: TextBounds {
+            left: 0,
+            top: 0,
+            right: 15,
+            bottom: 600,
+        },
         default_color: Color::rgb(255, 255, 255),
         decorations,
     };
     let black = Color::rgb(0, 0, 0);
     let right: &'static [TextDecoration] =
-        Box::leak(Box::new([TextDecoration::shadow(black, 6.0, 0.0)]));
+        Box::leak(Box::new([TextDecoration::shadow(black, 14.0, 0.0)]));
     let left: &'static [TextDecoration] =
-        Box::leak(Box::new([TextDecoration::shadow(black, -6.0, 0.0)]));
-    prepare_areas(&mut h, [area(right)]);
-    prepare_areas(&mut h, [area(left)]);
-    assert_eq!(
-        h.renderer.last_prepare_stats().direct_hits,
-        0,
-        "opposite offsets reach opposite sides and must re-select candidates"
-    );
+        Box::leak(Box::new([TextDecoration::shadow(black, -14.0, 0.0)]));
+    let right = prepare_areas(&mut h, [area(right)]);
+    let left = prepare_areas(&mut h, [area(left)]);
+    assert!(right.is_empty());
+    assert!(left.len() > right.len());
+    assert_eq!(h.renderer.last_prepare_stats().direct_hits, 1);
 }
 
 #[test]
 #[ignore = "Requires GPU or software renderer (wgpu adapter)"]
-fn border_width_change_reculls() {
+fn border_width_change_reculls_retained_glyphs() {
     let mut h = TestHarness::new();
     let mut buffer = h.make_buffer("Outlined");
     buffer.set_redraw(false);
@@ -853,7 +863,12 @@ fn border_width_change_reculls() {
         left: 20.0,
         top: 20.0,
         scale: 1.0,
-        bounds: full_bounds(),
+        bounds: TextBounds {
+            left: 0,
+            top: 0,
+            right: 15,
+            bottom: 600,
+        },
         default_color: Color::rgb(255, 255, 255),
         decorations,
     };
@@ -862,9 +877,11 @@ fn border_width_change_reculls() {
         Box::leak(Box::new([TextDecoration::outline(black, 1.0)]));
     let thick: &'static [TextDecoration] =
         Box::leak(Box::new([TextDecoration::outline(black, 8.0)]));
-    prepare_areas(&mut h, [area(thin)]);
-    prepare_areas(&mut h, [area(thick)]);
-    assert_eq!(h.renderer.last_prepare_stats().reculls, 1);
+    let thin = prepare_areas(&mut h, [area(thin)]);
+    let thick = prepare_areas(&mut h, [area(thick)]);
+    assert!(thin.is_empty());
+    assert!(thick.len() > thin.len());
+    assert_eq!(h.renderer.last_prepare_stats().direct_hits, 1);
 }
 
 #[test]

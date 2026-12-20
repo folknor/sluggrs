@@ -14,9 +14,10 @@ Built with LLMs. See [LLM.md](LLM.md).
 The repository is a Cargo workspace with two packages:
 
 - **`sluggrs`** (`crates/sluggrs`) - the core. It depends on neither wgpu nor cosmic-text. It owns font registration, glyph outline extraction, band building, the CPU-side glyph atlas and its per-frame protocol, instance construction, and the WGSL shader. The GPU side is a documented contract, not wgpu objects: the host creates and owns every buffer, bind group and pipeline, so the core works with whatever wgpu version the host uses.
-- **`sluggrs-iced`** (the root package) - a drop-in replacement for [cryoglyph](https://github.com/iced-rs/cryoglyph) in [iced](https://github.com/iced-rs/iced)'s wgpu text pipeline, built on the core. It keeps cryoglyph's API (`Cache`, `TextAtlas`, `TextRenderer`, `Viewport`, `TextArea`) on wgpu 30 and cosmic-text, and adds the raster fallback for bitmap glyphs and the text decorations (outline, ring, shadow, blurred shadow).
+- **`sluggrs-iced`** (the root package) - the wgpu 30 renderer with host-provided layout, faces and optional raster fallback. It owns the GPU atlas, text rendering and decorations.
+- **`sluggrs-cosmic`** (`crates/sluggrs-cosmic`) - the private cosmic-text facade implementing the [cryoglyph](https://github.com/iced-rs/cryoglyph)-shaped interface for [iced](https://github.com/iced-rs/iced).
 
-The two current consumers are an [iced fork](https://github.com/folknor/iced/tree/sluggrs), which depends on `sluggrs-iced`, and [GPUI](https://github.com/zed-industries/gpui), whose wgpu renderer uses the core directly on its own wgpu.
+The [iced fork](https://github.com/folknor/iced/tree/sluggrs) targets the cosmic facade for its next integration update. [GPUI](https://github.com/zed-industries/gpui) uses the core directly on its own wgpu.
 
 ## Using the core
 
@@ -39,7 +40,7 @@ A host registers fonts under keys of its choosing, then for each frame:
 - Small-size supersampling and stem darkening, plus an optional contrast and gamma coverage step
 - Per-instance clipping in framebuffer pixels
 - A bounded atlas with pressure-based compaction and a CPU cache for evicted glyphs
-- In `sluggrs-iced`: retained per-area caches that skip the glyph loop and the upload for unchanged text, raster fallback for bitmap glyphs, and text decorations
+- In `sluggrs-iced`: explicit per-area layout retention and instance upload reuse, raster fallback for bitmap glyphs, and text decorations
 
 ## Performance
 
@@ -58,7 +59,7 @@ Builds, tests, benchmarks and visual snapshots all run through `brokkr`. See [AG
 
 - [Eric Lengyel](https://terathon.com/) for the Slug algorithm, the [JCGT paper](http://jcgt.org/published/0006/02/02/), and dedicating the [patent](https://terathon.com/blog/decade-slug.html) to the public domain
 - [Slug reference shaders](https://github.com/EricLengyel/Slug) (MIT license), from whose HLSL the WGSL here is translated
-- [iced](https://github.com/iced-rs/iced) and [cryoglyph](https://github.com/iced-rs/cryoglyph) / [glyphon](https://github.com/grovesNL/glyphon) for the text rendering API `sluggrs-iced` targets
+- [iced](https://github.com/iced-rs/iced) and [cryoglyph](https://github.com/iced-rs/cryoglyph) / [glyphon](https://github.com/grovesNL/glyphon) for the text rendering API `sluggrs-cosmic` targets
 - [cosmic-text](https://github.com/pop-os/cosmic-text) for shaping, layout and the font system in the iced adapter
 - [skrifa](https://github.com/googlefonts/fontations), part of Google Fonts' fontations, for outline extraction
 

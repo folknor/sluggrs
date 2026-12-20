@@ -4,7 +4,12 @@
 //! `RasterState`, owned by `TextAtlas`. Per-frame instance data lives on
 //! `TextRenderer`, which draws using the shared resources.
 
-use std::collections::HashMap;
+use std::{
+    collections::{HashMap, HashSet},
+    hash::Hash,
+};
+
+use crate::input::{RasterImage, RasterPlacement, RasterResult, TextHost};
 use std::mem;
 
 use wgpu::{
@@ -28,12 +33,10 @@ pub(crate) struct RasterVertex {
 }
 
 /// Data collected during the vector glyph loop for non-vector glyphs.
-#[derive(Clone)]
-pub(crate) struct NonVectorGlyph {
-    pub physical: cosmic_text::PhysicalGlyph,
+pub(crate) struct NonVectorGlyph<K> {
+    pub placement: RasterPlacement<K>,
     pub color: [f32; 4],
     pub depth: f32,
-    pub line_y_scaled_rounded: f32,
     pub clip_bounds: [i32; 4],
 }
 
@@ -44,8 +47,8 @@ struct CachedGlyph {
     atlas_y: u16,
     atlas_w: u16,
     atlas_h: u16,
-    placement_left: i16,
-    placement_top: i16,
+    placement_left: i32,
+    placement_top: i32,
     is_color: bool,
 }
 
@@ -100,7 +103,7 @@ impl RowPacker {
 }
 
 /// Shared raster GPU resources, owned by `TextAtlas`.
-pub(crate) struct RasterState {
+pub(crate) struct RasterState<K> {
     device: Device,
     pipeline: RenderPipeline,
     atlas_texture: wgpu::Texture,
@@ -109,11 +112,12 @@ pub(crate) struct RasterState {
     bind_group: BindGroup,
     atlas_size: u32,
     packer: RowPacker,
-    glyph_cache: HashMap<cosmic_text::CacheKey, CachedGlyph>,
-    frame_used: usize,
+    glyph_cache: HashMap<K, CachedGlyph>,
+    frame_used: HashSet<K>,
+    generation: u64,
 }
 
-impl RasterState {
+impl<K: Clone + Eq + Hash> RasterState<K> {
     pub fn new(
         device: &Device,
         format: TextureFormat,
@@ -233,7 +237,8 @@ impl RasterState {
             atlas_size: INITIAL_ATLAS_SIZE,
             packer: RowPacker::new(INITIAL_ATLAS_SIZE, INITIAL_ATLAS_SIZE),
             glyph_cache: HashMap::new(),
-            frame_used: 0,
+            frame_used: HashSet::new(),
+            generation: 0,
         }
     }
 
@@ -242,30 +247,37 @@ impl RasterState {
     pub fn rasterize_glyphs(
         &mut self,
         queue: &Queue,
-        font_system: &mut cosmic_text::FontSystem,
-        swash_cache: &mut cosmic_text::SwashCache,
-        glyphs: &[NonVectorGlyph],
+        host: &mut impl TextHost<ImageKey = K>,
+        glyphs: &[NonVectorGlyph<K>],
         scroll: [f32; 2],
-    ) -> Vec<RasterVertex> {
-        self.frame_used = 0;
+    ) -> (Vec<RasterVertex>, Vec<K>, bool) {
         let mut instances = Vec::new();
+        let mut keys = Vec::new();
+        let mut unavailable = false;
 
         'restart: loop {
             instances.clear();
+            keys.clear();
             let mut grew = false;
 
             for nv in glyphs {
-                let cached = if let Some(&c) = self.glyph_cache.get(&nv.physical.cache_key) {
-                    c
+                let key = &nv.placement.key;
+                let cached = if let Some(&cached) = self.glyph_cache.get(key) {
+                    cached
                 } else {
-                    let image =
-                        match swash_cache.get_image_uncached(font_system, nv.physical.cache_key) {
-                            Some(img) => img,
-                            None => continue,
-                        };
-
-                    let w = image.placement.width;
-                    let h = image.placement.height;
+                    let image = match host.raster_image(key) {
+                        RasterResult::Image(image) => image,
+                        RasterResult::Empty => continue,
+                        RasterResult::Unavailable => {
+                            unavailable = true;
+                            continue;
+                        }
+                    };
+                    let [w, h] = image.size;
+                    let Some(rgba_data) = to_rgba(&image) else {
+                        unavailable = true;
+                        continue;
+                    };
                     if w == 0 || h == 0 {
                         continue;
                     }
@@ -284,8 +296,6 @@ impl RasterState {
                             }
                         }
                     };
-
-                    let rgba_data = to_premultiplied_rgba(&image);
 
                     queue.write_texture(
                         wgpu::TexelCopyTextureInfo {
@@ -311,23 +321,22 @@ impl RasterState {
                         },
                     );
 
-                    let is_color = matches!(image.content, cosmic_text::SwashContent::Color);
+                    let is_color = image.color;
                     let cached = CachedGlyph {
                         atlas_x: ax,
                         atlas_y: ay,
                         atlas_w: w as u16,
                         atlas_h: h as u16,
-                        placement_left: image.placement.left as i16,
-                        placement_top: image.placement.top as i16,
+                        placement_left: image.bearing[0],
+                        placement_top: image.bearing[1],
                         is_color,
                     };
-                    let _ = self.glyph_cache.insert(nv.physical.cache_key, cached);
+                    let _ = self.glyph_cache.insert(key.clone(), cached);
                     cached
                 };
 
-                let x = (nv.physical.x + cached.placement_left as i32) as f32;
-                let y = (nv.line_y_scaled_rounded as i32 + nv.physical.y
-                    - cached.placement_top as i32) as f32;
+                let x = nv.placement.origin[0] as f32 + cached.placement_left as f32;
+                let y = nv.placement.origin[1] as f32 - cached.placement_top as f32;
 
                 // Cull against clip bounds
                 let w_f = cached.atlas_w as f32;
@@ -347,7 +356,7 @@ impl RasterState {
                 };
 
                 let atlas_f = self.atlas_size as f32;
-                self.frame_used += 1;
+                keys.push(key.clone());
                 instances.push(RasterVertex {
                     screen_pos: [x, y],
                     screen_size: [w_f, h_f],
@@ -367,7 +376,8 @@ impl RasterState {
             break;
         }
 
-        instances
+        self.frame_used.extend(keys.iter().cloned());
+        (instances, keys, unavailable)
     }
 
     pub fn bind_group(&self) -> &BindGroup {
@@ -394,31 +404,29 @@ impl RasterState {
         pass.draw(0..4, 0..count);
     }
 
-    pub fn trim(&mut self) {
-        let cached = self.glyph_cache.len();
-        if cached > 0 && self.frame_used < cached / 4 && self.atlas_size > INITIAL_ATLAS_SIZE {
-            log::debug!(
-                "raster_text: trim reset ({}/{} glyphs in use, atlas {}x{})",
-                self.frame_used,
-                cached,
-                self.atlas_size,
-                self.atlas_size
-            );
-            self.atlas_size = INITIAL_ATLAS_SIZE;
-            self.atlas_texture = create_atlas_texture(&self.device, INITIAL_ATLAS_SIZE);
-            self.atlas_view = self
-                .atlas_texture
-                .create_view(&wgpu::TextureViewDescriptor::default());
-            let sampler = create_sampler(&self.device);
-            self.bind_group = create_bind_group(
-                &self.device,
-                &self.bind_group_layout,
-                &self.atlas_view,
-                &sampler,
-            );
-            self.packer.reset(INITIAL_ATLAS_SIZE, INITIAL_ATLAS_SIZE);
-            self.glyph_cache.clear();
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn mark_used(&mut self, keys: &[K]) -> bool {
+        if !keys.iter().all(|key| self.glyph_cache.contains_key(key)) {
+            return false;
         }
+        self.frame_used.extend(keys.iter().cloned());
+        true
+    }
+
+    pub fn trim(&mut self) {
+        if self.frame_used.len() < self.glyph_cache.len() / 4
+            && self.atlas_size > INITIAL_ATLAS_SIZE
+        {
+            self.reset();
+        }
+        self.frame_used.clear();
+    }
+
+    pub fn reset(&mut self) {
+        self.replace_texture(INITIAL_ATLAS_SIZE);
     }
 
     fn grow_atlas(&mut self) -> bool {
@@ -428,11 +436,13 @@ impl RasterState {
             log::error!("Raster atlas at device max {max_dim}, cannot grow");
             return false;
         }
-        log::debug!(
-            "Growing raster atlas: {0}x{0} → {1}x{1}",
-            self.atlas_size,
-            new_size
-        );
+        self.replace_texture(new_size);
+        true
+    }
+
+    fn replace_texture(&mut self, new_size: u32) {
+        self.generation += 1;
+        self.frame_used.clear();
         self.atlas_size = new_size;
         self.atlas_texture = create_atlas_texture(&self.device, new_size);
         self.atlas_view = self
@@ -447,7 +457,6 @@ impl RasterState {
         );
         self.packer.reset(new_size, new_size);
         self.glyph_cache.clear();
-        true
     }
 }
 
@@ -522,31 +531,26 @@ fn linear_to_srgb(v: u8) -> u8 {
     (srgb * 255.0 + 0.5) as u8
 }
 
-fn to_premultiplied_rgba(image: &cosmic_text::SwashImage) -> Vec<u8> {
-    match image.content {
-        cosmic_text::SwashContent::Color => {
-            let mut data = image.data.clone();
-            let (pixels, _) = data.as_chunks_mut::<4>();
-            for pixel in pixels {
-                let a = pixel[3] as f32 / 255.0;
-                pixel[0] = (pixel[0] as f32 * a) as u8;
-                pixel[1] = (pixel[1] as f32 * a) as u8;
-                pixel[2] = (pixel[2] as f32 * a) as u8;
-            }
-            data
-        }
-        _ => {
-            // Mask: expand to premultiplied RGBA (white * alpha).
-            // RGB channels are sRGB-encoded so hardware decode recovers
-            // linear coverage correctly (Rgba8UnormSrgb decodes RGB but not A).
-            let mut data = Vec::with_capacity(image.data.len() * 4);
-            for &alpha in &image.data {
+fn to_rgba(image: &RasterImage) -> Option<Vec<u8>> {
+    let [w, h] = image.size;
+    let row_bytes = (w as usize).checked_mul(if image.color { 4 } else { 1 })?;
+    if image.stride < row_bytes {
+        return None;
+    }
+    let mut data = Vec::new();
+    for row in 0..h as usize {
+        let start = row.checked_mul(image.stride)?;
+        let pixels = image.pixels.get(start..start.checked_add(row_bytes)?)?;
+        if image.color {
+            data.extend_from_slice(pixels);
+        } else {
+            for &alpha in pixels {
                 let srgb = linear_to_srgb(alpha);
                 data.extend_from_slice(&[srgb, srgb, srgb, alpha]);
             }
-            data
         }
     }
+    Some(data)
 }
 
 #[cfg(test)]

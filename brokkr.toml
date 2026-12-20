@@ -7,9 +7,9 @@ bench_lib = "bench/lib"
 # snapshot.rs also carries runic fixture text.
 [gremlins]
 exclude = [
-    "examples/email_bench.rs",
+    "crates/sluggrs-cosmic/examples/email_bench.rs",
     "examples/emoji_test",
-    "examples/snapshot.rs",
+    "crates/sluggrs-cosmic/examples/snapshot.rs",
 ]
 
 [sluggrs]
@@ -101,7 +101,7 @@ feature_unification = "selected"
 # The adapter alone, for the gpu profile.
 [[check]]
 name = "adapter"
-packages = ["sluggrs-iced"]
+packages = ["sluggrs-iced", "sluggrs-cosmic"]
 
 # Each member's production targets resolved alone (the cargo install /
 # downstream-dependency boundary), so neither library can compile only
@@ -120,11 +120,11 @@ targets = ["lib"]
 # Name both members so scoped core checks still compile instrumentation.
 [[lint_sweep]]
 name = "hotpath"
-features = ["sluggrs-iced/hotpath", "sluggrs/hotpath"]
+features = ["sluggrs-cosmic/hotpath", "sluggrs/hotpath"]
 
 [[lint_sweep]]
 name = "hotpath-alloc"
-features = ["sluggrs-iced/hotpath-alloc", "sluggrs/hotpath-alloc"]
+features = ["sluggrs-cosmic/hotpath-alloc", "sluggrs/hotpath-alloc"]
 
 # Guard the core's direct production dependencies. Its standalone GPU example
 # can use wgpu as a dev-dependency without adding it to the consumer graph.
@@ -132,6 +132,13 @@ features = ["sluggrs-iced/hotpath-alloc", "sluggrs/hotpath-alloc"]
 name = "core-production-dependencies"
 from = "sluggrs"
 allow = ["bytemuck", "hotpath", "rustc-hash", "skrifa"]
+kinds = ["normal", "build"]
+
+# Keep cosmic-text and swash on the facade side of the renderer boundary.
+[[dependency_rule]]
+name = "renderer-production-dependencies"
+from = "sluggrs-iced"
+allow = ["bytemuck", "hotpath", "log", "rustc-hash", "sluggrs", "wgpu"]
 kinds = ["normal", "build"]
 
 # Script benches (brokkr man bench). Every example bench shares one script:
@@ -164,7 +171,7 @@ alloc_features = ["hotpath-alloc"]
 
 [bench.shared-buffer]
 script_file = "bench/example.lua"
-description = "Shared buffer prepare: direct hits, reculls and misses"
+description = "Shared buffer prepare: retained layout hits and misses"
 target = "shared_buffer_bench"
 profile = "release"
 hotpath_features = ["hotpath"]

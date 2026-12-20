@@ -1,7 +1,7 @@
 //! Interactive sluggrs demo using the library's TextRenderer/TextAtlas pipeline.
 //! Arrow keys to scroll, mouse wheel to zoom, E to toggle MSAA+stem darkening.
 
-use sluggrs_iced::{
+use sluggrs_cosmic::{
     Cache, ColorMode, Resolution, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport,
 };
 
@@ -13,14 +13,15 @@ use winit::{
 };
 
 // Embedded fonts
-const INTER_VARIABLE: &[u8] = include_bytes!("fonts/InterVariable.ttf");
-const ROBOTO_REGULAR: &[u8] = include_bytes!("fonts/Roboto-Regular.ttf");
-const ROBOTO_THIN: &[u8] = include_bytes!("fonts/Roboto-Thin.ttf");
-const ROBOTO_BOLD: &[u8] = include_bytes!("fonts/Roboto-Bold.ttf");
-const CASKAYDIA: &[u8] = include_bytes!("fonts/CaskaydiaCoveNerdFont-Regular.ttf");
-const RUNES: &[u8] = include_bytes!("fonts/EBH Runes.otf");
-const TWEMOJI_COLR: &[u8] = include_bytes!("fonts/TwemojiCOLRv0.ttf");
-const NOTO_COLRV1: &[u8] = include_bytes!("fonts/NotoColorEmoji-Regular.ttf");
+const INTER_VARIABLE: &[u8] = include_bytes!("../../../examples/fonts/InterVariable.ttf");
+const ROBOTO_REGULAR: &[u8] = include_bytes!("../../../examples/fonts/Roboto-Regular.ttf");
+const ROBOTO_THIN: &[u8] = include_bytes!("../../../examples/fonts/Roboto-Thin.ttf");
+const ROBOTO_BOLD: &[u8] = include_bytes!("../../../examples/fonts/Roboto-Bold.ttf");
+const CASKAYDIA: &[u8] =
+    include_bytes!("../../../examples/fonts/CaskaydiaCoveNerdFont-Regular.ttf");
+const RUNES: &[u8] = include_bytes!("../../../examples/fonts/EBH Runes.otf");
+const TWEMOJI_COLR: &[u8] = include_bytes!("../../../examples/fonts/TwemojiCOLRv0.ttf");
+const NOTO_COLRV1: &[u8] = include_bytes!("../../../examples/fonts/NotoColorEmoji-Regular.ttf");
 
 fn color(r: u8, g: u8, b: u8) -> cosmic_text::Color {
     cosmic_text::Color::rgb(r, g, b)

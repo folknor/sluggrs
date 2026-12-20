@@ -1,0 +1,147 @@
+# Wgpu text renderer and cosmic facade
+
+`sluggrs-iced` provides the neutral wgpu 30 renderer. It owns the GPU cache,
+atlas, renderer, viewport, decorations and raster texture. Its input uses
+`TextHost`, `TextArea` and RGBA8 `Color`. The [core contract](core-api.md)
+covers the underlying atlas and frame protocol.
+
+`sluggrs-cosmic` adapts cosmic-text buffers and fonts to the renderer and
+provides the cryoglyph-shaped interface used by iced's `wgpu/src/text.rs`.
+Its workspace package is private. The iced fork migration targets this
+dependency under the local name `sluggrs`:
+
+```toml
+sluggrs = { package = "sluggrs-cosmic", git = "https://github.com/folknor/sluggrs.git", rev = "..." }
+```
+
+Before constructing a `Cache`, iced checks the adapter for both
+`wgpu::DownlevelFlags::VERTEX_STORAGE` and `FRAGMENT_STORAGE`, and that the
+device enables at least one storage buffer per shader stage with room for a
+nonempty atlas. Otherwise it selects the raster renderer.
+
+## Host input
+
+An area carries placement, scale, cull bounds, default color, ordered
+decorations and an optional `SourceIdentity`. Equal source ID and revision
+promise identical ordered runs, glyphs, styles, metadata and layout
+coordinates, including source scroll. Reusing an ID for new content requires
+a new revision. The renderer retains descriptors by source ID and occurrence
+within the submitted frame and compares the revision inside that slot. Area
+submission order controls drawing. Anonymous areas rebuild their descriptors
+on every prepare and still have ordered prepared slots.
+
+Run top, run height, baseline and glyph positions use finite layout pixels.
+Glyph y is relative to the run baseline and increases downward. Run and
+glyph coverage bounds are source-relative and must conservatively include
+ink from every possible rendering path, including raster bearings. Unknown
+bounds keep the run or glyph eligible. A host can certify that the visibility
+test yields a contiguous run range to enable an early exit. The cosmic
+facade reports unknown coverage because its line metrics cannot bound every
+vector and raster glyph.
+
+A retained descriptor stays in area-local coordinates and carries metadata.
+Prepare applies the current placement, viewport scroll, clipping, paint
+and decoration envelope to both fresh and retained descriptors. Atlas
+generation and provider stamp changes invalidate retained descriptors.
+Replay and border planning use the current prepared stream and its fill,
+supplement and raster dependencies. They work for anonymous areas too.
+
+Prepare calls the depth mapper once per logical glyph that passes the
+conservative coverage test, in current area, run and glyph order. Unknown
+glyph coverage survives this test. The actual vector or raster quad can
+still be culled. A raster restart reuses the mapped depth, and Ring, shadow
+and mask draws reuse the depth of their fill. Replay keeps the stream's
+already resolved depths. Vector upload reuse compares the resulting instance
+streams.
+
+## Face and raster providers
+
+Face IDs refer to immutable font bytes and collection indices within one
+atlas. The atlas allocates core `FontKey` values. Each glyph's effective
+variations drive both extraction and outline identity. The renderer uses
+those coordinates directly. Missing faces or unresolved effective
+coordinates prevent retention and replay and are retried. Definitive
+non-vector results can fall back to raster. Vector overflow remains
+transient and forces fresh prepare. Replay retries failed vector appends
+for atlas pressure accounting before refusing the stream.
+
+The raster host supplies an owned glyph token, a typed image key and a bitmap
+origin before bearings. The image provider is callable independently when
+the key misses or needs repacking. Its row stride is in bytes. Masks use one
+linear coverage byte per pixel. Color images use sRGB-encoded premultiplied
+RGBA8 compatible with the renderer's sRGB texture. A key must identify the
+same pixels, dimensions, bearings and interpretation for its namespace
+and generation. Empty and temporarily unavailable images are separate
+results. Unavailable images force fresh prepare. With no provider stamp,
+the renderer drops raster fallback glyphs.
+
+The host records the current provider namespace and generation on the
+atlas with `set_raster_stamp`. Changes invalidate raster replay and force
+fresh production. Raster texture replacement also invalidates replay of
+streams built against the old texture. A prepared draw owns the texture
+binding used for its vertices. Viewport scroll shifts and clips the bitmap
+after placement and leaves subpixel quantization alone.
+
+The cosmic facade binds an atlas to one `FontSystem` and its database.
+It maps fontdb IDs to renderer face IDs, derives `wght` when the face has
+that axis and maps `FAKE_ITALIC` to synthetic italic. The facade keeps
+cosmic's `LayoutGlyph::physical` and `SwashCache` for raster production.
+Swash's ambiguous `None` is treated as unavailable so it can be retried.
+For compatibility, vector placement retains the adapter's original
+interpretation of nonzero shaping offsets. Raster placement uses cosmic's
+scaled and signed shaping offsets, so fallback can shift a glyph with such
+offsets.
+
+The legacy facade entry points submit anonymous areas. The identity-aware
+entry points accept caller-owned snapshot tokens. Paragraph layout snapshots
+and resolved cached text need tokens renewed on layout mutation or
+replacement. An allocation address or Arc identity alone can be reused.
+Raw buffers and editors can omit the identity until their host supplies a
+layout token.
+
+## Behavioral differences from cryoglyph
+
+| Behavior | cryoglyph | sluggrs-cosmic | Consequence for `text.rs` |
+|---|---|---|---|
+| `SwashCache` | Rasterizes glyphs | Supplies fallback images | Pass the caller cache to immediate prepare |
+| `ColorMode` | Selects color conversion | Selects the atlas's paint conversion | See Color policy |
+| `trim()` | Clears usage sets, retains the atlas | May compact the sealed usage epoch | Trim each atlas used in the draw |
+| Atlas invalidation | Group version tracks some changes | Layout revision tracks compaction | Replay cached uploads; record again when replay fails, singleton groups included |
+| `PrepareError::AtlasFull` | Bitmap atlas hit the max texture size | Vector admission overflow goes to raster fallback | Keep handling prepare errors |
+| Per-glyph clipping | Crops quads and UVs against `TextBounds` | Relies on the scissor rect | See Clipping |
+| Depth metadata | Mapped per glyph during prepare | Mapped per glyph during record | Pass the depth callback to `record_with_depth` |
+
+Host rules: keep each batch's scissor rect and its renderer order. Collect
+the main atlas's renderers across the layer prepare loop and track touched
+uploads per group. A cached upload that reaches a different layer can reuse
+its record when the host's cache inputs and the replay checks agree. Finish
+the main atlas and each touched group after the layer prepare loop, before
+encoding the draw. The cached branch must honor a failed replay even when its
+group version, text version and transform still match.
+
+## Clipping
+
+The adapter does not clip per glyph. It culls glyphs entirely outside
+`TextBounds` and relies on the scissor rect the host sets before drawing;
+its instances carry the unbounded clip. The scissor is per fragment, so it
+clips partially visible glyphs exactly, and cached renders go through the
+same pass with the same scissor. Unlike cryoglyph there are no texture
+coordinates to crop: the fragment shader evaluates curves analytically.
+
+The cost is fragment work on the off-screen part of a partially visible
+quad, which is negligible for ordinary text and only grows for very large
+glyphs under tight clips.
+
+## Color policy
+
+The color mode is fixed when the atlas is constructed, and it is the
+adapter's compatibility mapping, not an instance of the core's working-space
+rule:
+
+- **Accurate:** tint and vector palette RGB pass through unchanged.
+- **Web:** tint and vector palette RGB are decoded with the exact sRGB EOTF.
+
+Stem darkening uses the resulting RGB, so Web mode changes coverage for some
+colored text. Bitmap glyphs keep their premultiplied representation in an
+`Rgba8UnormSrgb` texture, so sampling decodes them in both modes; the raster
+mask path uses the adapter's converted tint.

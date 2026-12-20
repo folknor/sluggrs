@@ -6,9 +6,9 @@ use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use cosmic_text::{Attrs, Buffer, FontSystem, Metrics, Shaping};
-use sluggrs_iced::band::{CurveLocation, build_bands};
-use sluggrs_iced::glyph_cache::{GlyphEntry, GlyphKey, GlyphMap, NON_VECTOR_GLYPH};
-use sluggrs_iced::outline::extract_outline;
+use sluggrs_cosmic::band::{CurveLocation, build_bands};
+use sluggrs_cosmic::glyph_cache::{GlyphEntry, GlyphKey, GlyphMap, NON_VECTOR_GLYPH};
+use sluggrs_cosmic::outline::extract_outline;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -378,7 +378,7 @@ fn band_data_sanity() {
         band_count_x,
         band_count_y,
         Vec::new(),
-        &mut sluggrs_iced::band::BandScratch::default(),
+        &mut sluggrs_cosmic::band::BandScratch::default(),
     );
 
     // Band counts should match requested
@@ -452,7 +452,7 @@ fn band_data_single_band() {
         1,
         1,
         Vec::new(),
-        &mut sluggrs_iced::band::BandScratch::default(),
+        &mut sluggrs_cosmic::band::BandScratch::default(),
     );
 
     assert_eq!(band_data.band_count_x, 1);

@@ -1,11 +1,13 @@
 use crate::GlyphInstance;
-use crate::glyph_cache::GlyphKey;
+use crate::input::{Color, RasterStamp, Run, TextHost};
 use crate::raster_text::{NonVectorGlyph, RasterVertex};
 use crate::text_atlas::TextAtlas;
 use crate::types::{
     DecorationExtents, DecorationMode, PhysicalDecoration, PrepareError, RenderError, TextArea,
 };
 use crate::viewport::Viewport;
+use sluggrs::{OutlineKey, Resolved};
+use std::hash::Hash;
 
 use rustc_hash::FxHashMap;
 use wgpu::util::DeviceExt;
@@ -17,54 +19,25 @@ use wgpu::{
 
 use crate::types::TextBounds;
 
-type BufferPtr = *const cosmic_text::Buffer;
-
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-struct TextAreaCacheKey {
-    buffer_ptr: BufferPtr,
-    occurrence: usize,
-}
-
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct PrepareStats {
     pub direct_hits: usize,
-    pub reculls: usize,
     pub misses: usize,
 }
 
-/// Cached prepared output for a single TextArea. Reusable when the text
-/// content, styling, and atlas state haven't changed.
-struct CachedTextArea {
-    left: f32,
-    top: f32,
-    scroll: [f32; 2],
-    scale: f32,
-    bounds: TextBounds,
-    default_color: cosmic_text::Color,
-    /// Resolved decorations, in input order. Color changes here are paint
-    /// only; spread and offset changes move `extents` and so are geometry.
-    decorations: Vec<PhysicalDecoration>,
-    /// Culling envelope the cached candidate set was selected against.
-    extents: DecorationExtents,
-    /// Per normal instance: whether it is a MONOCHROME VECTOR glyph, the only
-    /// kind a decoration covers. Parallel to `instances`, in glyph order.
-    ///
-    /// This records glyph kind, never whether the area happens to be
-    /// decorated right now: the vector is cached and survives placement
-    /// changes, so a presence flag would go stale the moment an area gains a
-    /// decoration without its text changing.
-    ///
-    /// A Ring draw supplies the fill for exactly these, so they are withheld
-    /// from the normal pipeline - and the ones NOT covered (color glyphs) must keep their position relative to them.
-    decorated: Vec<bool>,
+struct RetainedArea<T> {
+    revision: u64,
     atlas_generation: u64,
-    instances: Vec<GlyphInstance>,
-    distinct_keys: Vec<GlyphKey>,
-    non_vector_glyphs: Vec<NonVectorGlyph>,
-    /// Whether the cached candidates cover the entire area, so a later
-    /// placement-only change can re-cull them without re-walking the buffer.
-    complete: bool,
+    raster_stamp: Option<RasterStamp>,
+    runs: Vec<Run<T>>,
+}
+
+struct PreparedArea {
+    bounds: [f32; 4],
+    decorations: Vec<PhysicalDecoration>,
+    instances: std::ops::Range<usize>,
+    borders: Vec<Option<(OutlineKey, f32)>>,
 }
 
 /// Per-decoration-draw paint. 32 bytes, matching `BorderParams` in the
@@ -81,9 +54,9 @@ struct BorderUniform {
 }
 
 impl BorderUniform {
-    fn of(atlas: &TextAtlas, decoration: &PhysicalDecoration) -> Self {
+    fn of(color: [f32; 4], decoration: &PhysicalDecoration) -> Self {
         Self {
-            color: atlas.paint(decoration.color),
+            color,
             spread: decoration.spread,
             mode: match decoration.mode {
                 DecorationMode::Solid => 0,
@@ -131,12 +104,12 @@ struct OrderedDraw {
 /// here - it moves the finished shadow at composite time, and applying it
 /// twice would double it.
 #[allow(clippy::too_many_arguments)]
-fn encode_blur_job(
+fn encode_blur_job<K: Clone + Eq + Hash>(
     resources: &mut crate::blur::BlurResources,
     device: &Device,
     queue: &Queue,
     encoder: &mut CommandEncoder,
-    atlas: &TextAtlas,
+    atlas: &TextAtlas<K>,
     instances: &[GlyphInstance],
     geometry: crate::blur::BlurGeometry,
     color: [f32; 4],
@@ -284,25 +257,6 @@ struct PendingBlur {
     depth: f32,
 }
 
-/// The area's clip rect in physical pixels, for clipping a shadow.
-fn plan_bounds(plan: &AreaPlan<'_>) -> [f32; 4] {
-    let bounds = match plan {
-        AreaPlan::Miss(area) => [
-            area.bounds_min_x,
-            area.bounds_min_y,
-            area.bounds_max_x,
-            area.bounds_max_y,
-        ],
-        AreaPlan::ReCull { bounds, .. } | AreaPlan::HitDirect { bounds, .. } => *bounds,
-    };
-    [
-        bounds[0] as f32,
-        bounds[1] as f32,
-        bounds[2] as f32,
-        bounds[3] as f32,
-    ]
-}
-
 /// The distinct depths present among these instances, farthest first.
 ///
 /// A composite quad carries one depth, so a blurred shadow is built once per
@@ -416,23 +370,6 @@ fn widest_spread(decorations: &[PhysicalDecoration]) -> Option<f32> {
         })
 }
 
-/// Find the border-eligible glyph key behind an emitted instance, with its
-/// units-per-em. Only monochrome vector glyphs have border descriptors.
-fn bordered_key_for(
-    atlas: &TextAtlas,
-    distinct_keys: &[GlyphKey],
-    glyph_offset: u32,
-) -> Option<(GlyphKey, f32)> {
-    distinct_keys.iter().find_map(|key| {
-        atlas.glyph(key).and_then(|entry| {
-            (!entry.is_non_vector()
-                && !entry.is_color_vector()
-                && entry.glyph_offset == glyph_offset)
-                .then_some((*key, entry.units_per_em))
-        })
-    })
-}
-
 /// The two independent capacities one border blob must satisfy across
 /// every use of its glyph in a frame.
 #[derive(Clone, Copy, Default)]
@@ -458,74 +395,6 @@ fn instance_stream_unchanged(current: &[GlyphInstance], previous: &[GlyphInstanc
     bytemuck::cast_slice::<_, u8>(current) == bytemuck::cast_slice::<_, u8>(previous)
 }
 
-/// One glyph queued for instance packing in pass 3 (cache-miss areas only).
-struct WorkItem<'a> {
-    glyph: &'a cosmic_text::LayoutGlyph,
-    line_y: f32,
-    key: GlyphKey,
-}
-
-/// Per-area context for a cache-miss area. Built in pass 1, consumed in pass 3.
-struct MissArea<'a> {
-    cache_key: TextAreaCacheKey,
-    text_area: TextArea<'a>,
-    work_start: usize,
-    work_end: usize,
-    bounds_min_x: i32,
-    bounds_min_y: i32,
-    bounds_max_x: i32,
-    bounds_max_y: i32,
-    default_color: [f32; 4],
-    all_runs_included: bool,
-    decorations: Vec<PhysicalDecoration>,
-    extents: DecorationExtents,
-}
-
-/// Plan record per text area produced by pass 1 and consumed by pass 3 in input order.
-enum AreaPlan<'a> {
-    HitDirect {
-        cache_key: TextAreaCacheKey,
-        decorations: Vec<PhysicalDecoration>,
-        /// Carried so a blurred shadow is still clipped to its area. There is
-        /// no per-area scissor - one pass draws every area - so falling back
-        /// to the viewport would let a cached blur paint outside its bounds
-        /// on exactly the frames that hit the cache.
-        bounds: [i32; 4],
-    },
-    ReCull {
-        cache_key: TextAreaCacheKey,
-        dx: f32,
-        dy: f32,
-        left: f32,
-        top: f32,
-        bounds: [i32; 4],
-        scroll: [f32; 2],
-        decorations: Vec<PhysicalDecoration>,
-        extents: DecorationExtents,
-    },
-    Miss(MissArea<'a>),
-}
-
-impl AreaPlan<'_> {
-    /// The area's decorations, whatever the plan kind.
-    fn decorations(&self) -> &[PhysicalDecoration] {
-        match self {
-            AreaPlan::HitDirect { decorations, .. } | AreaPlan::ReCull { decorations, .. } => {
-                decorations
-            }
-            AreaPlan::Miss(area) => &area.decorations,
-        }
-    }
-}
-
-/// How a cached area relates to the requested placement (`left`, `top`,
-/// viewport scroll). See `classify_placement`.
-enum PlacementClass {
-    Direct,
-    ReCull,
-    Miss,
-}
-
 #[derive(Clone, Copy, PartialEq)]
 struct FrameView {
     resolution: crate::types::Resolution,
@@ -545,7 +414,7 @@ impl From<&Viewport> for FrameView {
 
 /// A text renderer that uses the Slug algorithm to render text into an
 /// existing render pass.
-pub struct TextRenderer {
+pub struct TextRenderer<T = (), K = ()> {
     vertex_buffer: Buffer,
     vertex_buffer_size: u64,
     pipeline: RenderPipeline,
@@ -574,21 +443,21 @@ pub struct TextRenderer {
     depth_stencil: Option<DepthStencilState>,
     draws: Vec<OrderedDraw>,
     glyphs_to_render: u32,
-    /// Per-TextArea retained cache, keyed by buffer pointer and occurrence.
-    text_area_cache: FxHashMap<TextAreaCacheKey, CachedTextArea>,
-    /// Per-frame occurrence counters for shared buffers.
-    text_area_occurrences: FxHashMap<BufferPtr, usize>,
+    retained: FxHashMap<(u64, usize), RetainedArea<T>>,
     last_prepare_stats: PrepareStats,
-    /// Resolution from last frame, for cache invalidation.
-    cached_resolution: crate::types::Resolution,
     /// Atlas generation at last prepare() - detects trim(reset) between prepare and render.
     prepared_atlas_generation: u64,
     prepared_uploaded_bytes: u64,
     recorded_frame: Option<u64>,
     pending_emission: bool,
     frame_view: Option<FrameView>,
-    ordered_areas: Vec<(TextAreaCacheKey, [f32; 4])>,
-    overflowed: Vec<GlyphKey>,
+    prepared_areas: Vec<PreparedArea>,
+    fill_keys: Vec<OutlineKey>,
+    overflowed: Vec<OutlineKey>,
+    raster_keys: Vec<K>,
+    raster_stamp: Option<RasterStamp>,
+    raster_generation: Option<u64>,
+    retryable_failure: bool,
     pending_blurs: Vec<PendingBlur>,
     // Raster vertices use UVs normalized for the texture that produced them.
     raster_bind_group: Option<BindGroup>,
@@ -601,9 +470,9 @@ pub struct TextRenderer {
     raster_glyphs_to_render: u32,
 }
 
-impl TextRenderer {
+impl<T, K: Clone + Eq + Hash> TextRenderer<T, K> {
     pub fn new(
-        atlas: &mut TextAtlas,
+        atlas: &mut TextAtlas<K>,
         device: &Device,
         multisample: MultisampleState,
         depth_stencil: Option<DepthStencilState>,
@@ -648,20 +517,20 @@ impl TextRenderer {
             depth_stencil,
             draws: Vec::new(),
             glyphs_to_render: 0,
-            text_area_cache: FxHashMap::default(),
-            text_area_occurrences: FxHashMap::default(),
+            retained: FxHashMap::default(),
             last_prepare_stats: PrepareStats::default(),
-            cached_resolution: crate::types::Resolution {
-                width: 0,
-                height: 0,
-            },
             prepared_atlas_generation: 0,
             prepared_uploaded_bytes: 0,
             recorded_frame: None,
             pending_emission: false,
             frame_view: None,
-            ordered_areas: Vec::new(),
+            prepared_areas: Vec::new(),
+            fill_keys: Vec::new(),
             overflowed: Vec::new(),
+            raster_keys: Vec::new(),
+            raster_stamp: None,
+            raster_generation: None,
+            retryable_failure: false,
             pending_blurs: Vec::new(),
             raster_bind_group: None,
             atlas_id: atlas.id(),
@@ -678,29 +547,21 @@ impl TextRenderer {
     /// since it carries any requested blur passes. Use the atlas frame API
     /// to plan and upload once for all renderers sharing an atlas.
     #[allow(clippy::too_many_arguments)]
-    pub fn prepare_with_depth<'a>(
+    pub fn prepare_with_depth<'a, H: TextHost<RasterToken = T, ImageKey = K, Source: 'a>>(
         &mut self,
         device: &Device,
         queue: &Queue,
         encoder: &mut CommandEncoder,
-        font_system: &mut cosmic_text::FontSystem,
-        atlas: &mut TextAtlas,
+        host: &mut H,
+        atlas: &mut TextAtlas<K>,
         viewport: &Viewport,
-        text_areas: impl IntoIterator<Item = TextArea<'a>>,
-        _cache: &mut cosmic_text::SwashCache,
+        text_areas: impl IntoIterator<Item = TextArea<'a, H::Source>>,
         metadata_to_depth: impl FnMut(usize) -> f32,
     ) -> Result<(), PrepareError> {
         atlas.begin_legacy();
-        self.record(
-            queue,
-            font_system,
-            atlas,
-            viewport,
-            text_areas,
-            metadata_to_depth,
-        )?;
+        self.record(queue, host, atlas, viewport, text_areas, metadata_to_depth)?;
         let mut requirements = FxHashMap::default();
-        self.border_requirements(atlas, &mut requirements);
+        self.border_requirements(&mut requirements);
         atlas.plan_borders(requirements);
         self.emit(device, queue, atlas);
         atlas.flush_uploads(queue, false);
@@ -711,27 +572,20 @@ impl TextRenderer {
     /// Record a stream into an explicit atlas frame. Submit it to
     /// `TextAtlas::finish_frame` before rendering.
     #[allow(clippy::too_many_arguments)]
-    pub fn record_with_depth<'a>(
+    pub fn record_with_depth<'a, H: TextHost<RasterToken = T, ImageKey = K, Source: 'a>>(
         &mut self,
         queue: &Queue,
-        font_system: &mut cosmic_text::FontSystem,
-        atlas: &mut TextAtlas,
+        host: &mut H,
+        atlas: &mut TextAtlas<K>,
         viewport: &Viewport,
-        text_areas: impl IntoIterator<Item = TextArea<'a>>,
+        text_areas: impl IntoIterator<Item = TextArea<'a, H::Source>>,
         metadata_to_depth: impl FnMut(usize) -> f32,
     ) -> Result<(), PrepareError> {
         let frame = atlas.collecting_frame();
         if self.is_recorded(atlas, frame) {
             atlas.remove_participant();
         }
-        self.record(
-            queue,
-            font_system,
-            atlas,
-            viewport,
-            text_areas,
-            metadata_to_depth,
-        )?;
+        self.record(queue, host, atlas, viewport, text_areas, metadata_to_depth)?;
         atlas.add_participant();
         self.recorded_frame = Some(frame);
         Ok(())
@@ -739,13 +593,13 @@ impl TextRenderer {
 
     #[hotpath::measure]
     #[allow(clippy::too_many_arguments)] // keeps the caller's depth callback local
-    fn record<'a>(
+    fn record<'a, H: TextHost<RasterToken = T, ImageKey = K, Source: 'a>>(
         &mut self,
         queue: &Queue,
-        font_system: &mut cosmic_text::FontSystem,
-        atlas: &mut TextAtlas,
+        host: &mut H,
+        atlas: &mut TextAtlas<K>,
         viewport: &Viewport,
-        text_areas: impl IntoIterator<Item = TextArea<'a>>,
+        text_areas: impl IntoIterator<Item = TextArea<'a, H::Source>>,
         mut metadata_to_depth: impl FnMut(usize) -> f32,
     ) -> Result<(), PrepareError> {
         assert_eq!(
@@ -754,420 +608,222 @@ impl TextRenderer {
             "TextRenderer must be prepared with the TextAtlas used to construct it"
         );
         let previous_instances = std::mem::take(&mut self.instances);
+        let previous_glyph_count = std::mem::take(&mut self.glyphs_to_render);
         self.recorded_frame = None;
         self.frame_view = None;
-        self.ordered_areas.clear();
+        self.prepared_areas.clear();
+        self.fill_keys.clear();
         self.overflowed.clear();
+        self.raster_keys.clear();
+        self.retryable_failure = false;
         self.pending_emission = false;
         self.draws.clear();
-        // Every early return below - validation, glyph resolution, border
-        // capacity - leaves the instance streams emptied but the vertex
-        // buffer holding the previous frame. Zero the counts up front so a
-        // caller that logs the error and renders anyway draws nothing rather
-        // than last frame's glyphs from a stale buffer.
-        let previous_glyph_count = std::mem::replace(&mut self.glyphs_to_render, 0);
         self.raster_glyphs_to_render = 0;
-        self.text_area_occurrences.clear();
-        let mut non_vector_collector: Vec<NonVectorGlyph> = Vec::new();
 
         let resolution = viewport.resolution();
         let scroll = viewport.scroll_offset();
-        let atlas_gen = atlas.generation();
+        let atlas_generation = atlas.generation();
+        let raster_stamp = atlas.raster_stamp();
+        let mut occurrences = FxHashMap::<u64, usize>::default();
+        let mut stats = PrepareStats::default();
+        let mut raster = Vec::new();
+        let mut resolved = FxHashMap::default();
 
-        if resolution != self.cached_resolution {
-            self.text_area_cache.clear();
-            self.cached_resolution = resolution;
-        }
-
-        // Only an all-direct-hit frame may reuse the vector vertex buffer.
-        let mut all_direct_hits = true;
-        let mut prepare_stats = PrepareStats::default();
-
-        let mut plans: Vec<AreaPlan<'a>> = Vec::new();
-        let mut work: Vec<WorkItem<'a>> = Vec::new();
-        let mut distinct_misses: Vec<GlyphKey> = Vec::new();
-
-        // ===== Pass 1: classify areas, collect work items =====
-        for text_area in text_areas {
-            // Enforced here, not left to the caller: these combinations are
-            // ones the execution model cannot draw, so accepting them would
-            // mean rendering something other than what was asked for.
-
-            let buffer_ptr = text_area.buffer as BufferPtr;
-            let count = self.text_area_occurrences.entry(buffer_ptr).or_default();
-            let cache_key = TextAreaCacheKey {
-                buffer_ptr,
-                occurrence: *count,
-            };
-            *count += 1;
-
-            if let Some(cached) = self.text_area_cache.get(&cache_key)
-                && !text_area.buffer.redraw()
-                && cached.scale == text_area.scale
-                && cached.bounds == text_area.bounds
-                && cached.default_color == text_area.default_color
-                && cached.atlas_generation == atlas_gen
-            {
-                let glyphs_valid = cached
-                    .distinct_keys
-                    .iter()
-                    .all(|k| atlas.glyph_mark_used(k).is_some());
-
-                if glyphs_valid {
-                    let dx = text_area.left - cached.left;
-                    let dy = text_area.top - cached.top;
-                    let decorations = text_area.physical_decorations()?;
-                    let extents = DecorationExtents::of(&decorations, DECORATION_AA);
-                    // Color is paint only - it rides in the uniform and never
-                    // moves a candidate. Spread and offset are geometry, and
-                    // they are exactly what `extents` summarizes, so the
-                    // envelope is the placement-validity test.
-                    let extents_match = cached.extents == extents;
-                    match classify_placement(
-                        dx,
-                        dy,
-                        cached.scroll == scroll && extents_match,
-                        cached.complete,
-                        !cached.non_vector_glyphs.is_empty(),
-                    ) {
-                        PlacementClass::Direct => {
-                            prepare_stats.direct_hits += 1;
-                            plans.push(AreaPlan::HitDirect {
-                                cache_key,
-                                decorations,
-                                bounds: clipped_bounds(text_area.bounds, resolution),
-                            });
-                            continue;
-                        }
-                        PlacementClass::ReCull => {
-                            all_direct_hits = false;
-                            prepare_stats.reculls += 1;
-                            plans.push(AreaPlan::ReCull {
-                                cache_key,
-                                dx,
-                                dy,
-                                left: text_area.left,
-                                top: text_area.top,
-                                bounds: clipped_bounds(text_area.bounds, resolution),
-                                scroll,
-                                decorations,
-                                extents,
-                            });
-                            continue;
-                        }
-                        // Fall through to the miss path below.
-                        PlacementClass::Miss => {}
-                    }
-                }
-            }
-
-            all_direct_hits = false;
-            prepare_stats.misses += 1;
-            let [bounds_min_x, bounds_min_y, bounds_max_x, bounds_max_y] =
-                clipped_bounds(text_area.bounds, resolution);
-
-            let default_color = atlas.paint(color_to_f32(text_area.default_color));
-            let decorations = text_area.physical_decorations()?;
+        for area in text_areas {
+            let decorations = area.physical_decorations()?;
             let extents = DecorationExtents::of(&decorations, DECORATION_AA);
-            let work_start = work.len();
+            let bounds = clipped_bounds(area.bounds, resolution);
+            let origin = [area.left, area.top];
+            let slot = area.identity.map(|identity| {
+                let occurrence = occurrences.entry(identity.source_id).or_default();
+                let key = (identity.source_id, *occurrence);
+                *occurrence += 1;
+                (key, identity.revision)
+            });
+            let retained = slot.and_then(|(key, revision)| {
+                self.retained.remove(&key).filter(|area| {
+                    area.revision == revision
+                        && area.atlas_generation == atlas_generation
+                        && area.raster_stamp == raster_stamp
+                })
+            });
+            let runs = if let Some(retained) = retained {
+                stats.direct_hits += 1;
+                retained.runs
+            } else {
+                stats.misses += 1;
+                let mut runs = Vec::new();
+                host.visit_runs(area.source, &mut |run| runs.push(run));
+                runs
+            };
 
-            let mut all_runs_included = true;
+            let start = self.instances.len();
+            let mut borders = Vec::new();
+            let mut all_faces_available = runs
+                .iter()
+                .all(|run| run.glyphs.iter().all(|glyph| glyph.variations.is_some()));
+            self.retryable_failure |= !all_faces_available;
+            let contiguous = host.contiguous_visibility(area.source);
             let mut started_visible_range = false;
-            for run in text_area.buffer.layout_runs() {
-                if !run_is_visible(
-                    text_area.top,
-                    text_area.scale,
-                    scroll[1],
-                    &run,
-                    bounds_min_y,
-                    bounds_max_y,
-                    extents,
-                ) {
-                    all_runs_included = false;
-                    if started_visible_range {
+            for run in &runs {
+                if !coverage_visible(run.coverage, origin, area.scale, scroll, bounds, extents) {
+                    if contiguous && started_visible_range {
                         break;
                     }
                     continue;
                 }
                 started_visible_range = true;
-                let line_y = run.line_y;
-                for glyph in run.glyphs {
-                    let key = GlyphKey::from_layout_glyph(glyph);
-                    if atlas.glyph_mark_used(&key).is_none() {
-                        distinct_misses.push(key);
+                for glyph in &run.glyphs {
+                    if !coverage_visible(
+                        glyph.coverage,
+                        origin,
+                        area.scale,
+                        scroll,
+                        bounds,
+                        extents,
+                    ) {
+                        continue;
                     }
-                    work.push(WorkItem { glyph, line_y, key });
-                }
-            }
-            let work_end = work.len();
-
-            plans.push(AreaPlan::Miss(MissArea {
-                cache_key,
-                text_area,
-                work_start,
-                work_end,
-                bounds_min_x,
-                bounds_min_y,
-                bounds_max_x,
-                bounds_max_y,
-                default_color,
-                all_runs_included,
-                decorations,
-                extents,
-            }));
-        }
-
-        // ===== Pass 2: resolve distinct misses =====
-        // Sort+dedup so each glyph is extracted+uploaded once even if it
-        // appears across many text areas. Future: parallelize the extract
-        // step with serial atlas commit.
-        distinct_misses.sort_unstable();
-        distinct_misses.dedup();
-        for key in &distinct_misses {
-            if atlas.resolve_glyph(font_system, *key) {
-                self.overflowed.push(*key);
-            }
-        }
-
-        // Lower borrowed inputs to owned fill streams. Decoration selection
-        // happens after every participating renderer has recorded or replayed.
-        for plan in &plans {
-            let decorations = plan.decorations();
-            let cache_key = match plan {
-                AreaPlan::HitDirect { cache_key, .. } | AreaPlan::ReCull { cache_key, .. } => {
-                    *cache_key
-                }
-                AreaPlan::Miss(area) => area.cache_key,
-            };
-            self.ordered_areas.push((cache_key, plan_bounds(plan)));
-            match plan {
-                AreaPlan::HitDirect { cache_key, .. } => {
-                    let cached = self
-                        .text_area_cache
-                        .get_mut(cache_key)
-                        .expect("direct-hit cache entry exists");
-                    self.instances.extend_from_slice(&cached.instances);
-                    non_vector_collector.extend_from_slice(&cached.non_vector_glyphs);
-                    cached.decorations = decorations.to_vec();
-                }
-                AreaPlan::ReCull {
-                    cache_key,
-                    dx,
-                    dy,
-                    left,
-                    top,
-                    bounds,
-                    scroll,
-                    extents,
-                    ..
-                } => {
-                    let cached = self
-                        .text_area_cache
-                        .get_mut(cache_key)
-                        .expect("re-cull cache entry exists");
-                    let (instances, decorated, complete) = re_cull_vector_instances(
-                        &cached.instances,
-                        &cached.decorated,
-                        cached.complete,
-                        *dx,
-                        *dy,
-                        *scroll,
-                        *bounds,
-                        *extents,
-                    );
-                    non_vector_collector.extend_from_slice(&cached.non_vector_glyphs);
-                    self.instances.extend_from_slice(&instances);
-                    cached.left = *left;
-                    cached.top = *top;
-                    cached.scroll = *scroll;
-                    cached.decorations = decorations.to_vec();
-                    cached.extents = *extents;
-                    cached.instances = instances;
-                    cached.decorated = decorated;
-                    cached.complete = complete;
-                }
-                AreaPlan::Miss(area) => {
-                    let mut area_instances: Vec<GlyphInstance> = Vec::new();
-                    let mut area_decorated: Vec<bool> = Vec::new();
-                    let mut area_non_vector: Vec<NonVectorGlyph> = Vec::new();
-                    let mut area_keys: Vec<GlyphKey> = Vec::new();
-                    let mut complete = area.all_runs_included;
-
-                    let text_area = &area.text_area;
-                    let bounds = [
-                        area.bounds_min_x,
-                        area.bounds_min_y,
-                        area.bounds_max_x,
-                        area.bounds_max_y,
-                    ];
-
-                    for wi in &work[area.work_start..area.work_end] {
-                        let glyph = wi.glyph;
-                        let entry = atlas
-                            .glyph(&wi.key)
-                            .unwrap_or(crate::glyph_cache::NON_VECTOR_GLYPH);
-                        area_keys.push(wi.key);
-
-                        if entry.is_non_vector() {
-                            let physical =
-                                glyph.physical((text_area.left, text_area.top), text_area.scale);
-                            let color = match glyph.color_opt {
-                                Some(c) => atlas.paint(color_to_f32(c)),
-                                None => area.default_color,
-                            };
-                            area_non_vector.push(NonVectorGlyph {
-                                physical,
-                                color,
-                                depth: metadata_to_depth(glyph.metadata),
-                                line_y_scaled_rounded: (wi.line_y * text_area.scale).round(),
-                                clip_bounds: [
-                                    area.bounds_min_x,
-                                    area.bounds_min_y,
-                                    area.bounds_max_x,
-                                    area.bounds_max_y,
-                                ],
+                    let depth = metadata_to_depth(glyph.metadata);
+                    let color =
+                        atlas.paint(color_to_f32(glyph.color.unwrap_or(area.default_color)));
+                    let font = glyph.variations.as_ref().and_then(|_| {
+                        atlas
+                            .font_key(glyph.face)
+                            .or_else(|| atlas.register_face(glyph.face, host.face(glyph.face)?))
+                    });
+                    if font.is_none() {
+                        all_faces_available = false;
+                        self.retryable_failure = true;
+                    }
+                    let outline =
+                        font.zip(glyph.variations.as_ref())
+                            .and_then(|(font, variations)| {
+                                OutlineKey::new(
+                                    font,
+                                    glyph.id,
+                                    variations.clone(),
+                                    glyph.synthetic_italic,
+                                )
                             });
-                            continue;
-                        }
-
-                        if entry.is_color_vector() {
-                            if let Some(color_entry) = atlas.color_glyph(&wi.key) {
-                                let scale =
-                                    glyph.font_size * text_area.scale / color_entry.units_per_em;
-                                let glyph_x =
-                                    text_area.left + (glyph.x + glyph.x_offset) * text_area.scale;
-                                let glyph_y =
-                                    text_area.top + (wi.line_y + glyph.y_offset) * text_area.scale;
-                                let [min_x, min_y, max_x, max_y] = color_entry.bounds;
-                                let screen_x = glyph_x + min_x * scale;
-                                let screen_y = glyph_y - max_y * scale;
-                                let screen_w = (max_x - min_x) * scale;
-                                let screen_h = (max_y - min_y) * scale;
-
-                                let screen_rect = [screen_x, screen_y, screen_w, screen_h];
-                                if vector_rect_visible(
-                                    screen_rect,
-                                    scroll,
-                                    bounds,
-                                    DecorationExtents::default(),
-                                ) {
-                                    area_instances.push(GlyphInstance {
-                                        screen_rect,
-                                        color: match glyph.color_opt {
-                                            Some(c) => atlas.paint(color_to_f32(c)),
-                                            None => area.default_color,
-                                        },
-                                        glyph_offset: color_entry.glyph_offset,
-                                        cmd_texels: color_entry.cmd_texels,
-                                        clip: sluggrs::UNBOUNDED_CLIP,
-                                        depth: metadata_to_depth(glyph.metadata),
-                                        ppem: glyph.font_size * text_area.scale,
-                                    });
-                                    // Color glyphs are never decorated.
-                                    area_decorated.push(false);
-                                } else {
-                                    complete = false;
+                    let entry = outline.as_ref().map(|key| {
+                        resolved.entry(key.clone()).or_insert_with(|| {
+                            let entry = atlas.resolve(key);
+                            match entry {
+                                Resolved::Overflow => self.overflowed.push(key.clone()),
+                                Resolved::Mono(_) | Resolved::Color(_) => {
+                                    self.fill_keys.push(key.clone());
                                 }
-                            } else {
-                                complete = false;
+                                Resolved::NotVector => {}
+                            }
+                            entry
+                        })
+                    });
+                    let (glyph_offset, cmd_texels, units, rect) = match entry {
+                        Some(Resolved::Mono(entry)) => {
+                            (entry.glyph_offset, 0, entry.units_per_em, entry.bounds)
+                        }
+                        Some(Resolved::Color(entry)) => (
+                            entry.glyph_offset,
+                            entry.cmd_texels,
+                            entry.units_per_em,
+                            entry.bounds,
+                        ),
+                        _ => {
+                            if raster_stamp.is_some()
+                                && let Some(placement) = host.raster_placement(
+                                    &glyph.raster_token,
+                                    origin,
+                                    area.scale,
+                                    run.baseline,
+                                )
+                            {
+                                raster.push(NonVectorGlyph {
+                                    placement,
+                                    color,
+                                    depth,
+                                    clip_bounds: bounds,
+                                });
                             }
                             continue;
                         }
-
-                        let scale = glyph.font_size * text_area.scale / entry.units_per_em;
-                        let [min_x, min_y, max_x, max_y] = entry.bounds;
-
-                        let glyph_x = text_area.left + (glyph.x + glyph.x_offset) * text_area.scale;
-                        let glyph_y =
-                            text_area.top + (wi.line_y + glyph.y_offset) * text_area.scale;
-
-                        let screen_x = glyph_x + min_x * scale;
-                        let screen_y = glyph_y - max_y * scale;
-                        let screen_w = (max_x - min_x) * scale;
-                        let screen_h = (max_y - min_y) * scale;
-
-                        let screen_rect = [screen_x, screen_y, screen_w, screen_h];
-                        if !vector_rect_visible(screen_rect, scroll, bounds, area.extents) {
-                            complete = false;
-                            continue;
-                        }
-
-                        let color = match glyph.color_opt {
-                            Some(c) => atlas.paint(color_to_f32(c)),
-                            None => area.default_color,
-                        };
-
-                        let fill_instance = GlyphInstance {
+                    };
+                    let ppem = glyph.size * area.scale;
+                    let scale = ppem / units;
+                    let [min_x, min_y, max_x, max_y] = rect;
+                    let x = area.left + glyph.position[0] * area.scale;
+                    let y = area.top + (run.baseline + glyph.position[1]) * area.scale;
+                    let screen_rect = [
+                        x + min_x * scale,
+                        y - max_y * scale,
+                        (max_x - min_x) * scale,
+                        (max_y - min_y) * scale,
+                    ];
+                    let mono = cmd_texels == 0;
+                    let envelope = if mono {
+                        extents
+                    } else {
+                        DecorationExtents::default()
+                    };
+                    if vector_rect_visible(screen_rect, scroll, bounds, envelope) {
+                        self.instances.push(GlyphInstance {
                             screen_rect,
                             color,
-                            glyph_offset: entry.glyph_offset,
-                            cmd_texels: 0,
+                            glyph_offset,
+                            cmd_texels,
                             clip: sluggrs::UNBOUNDED_CLIP,
-                            depth: metadata_to_depth(glyph.metadata),
-                            ppem: glyph.font_size * text_area.scale,
-                        };
-                        area_instances.push(fill_instance);
-                        // Glyph KIND, not "this area currently has
-                        // decorations". The flag is cached and survives a
-                        // re-cull, so recording presence would leave an area
-                        // that gained a Ring after being cached undecorated
-                        // treating its mono glyphs as ordinary fills.
-                        area_decorated.push(true);
+                            depth,
+                            ppem,
+                        });
+                        borders.push(outline.filter(|_| mono).map(|key| (key, units)));
                     }
-
-                    area_keys.sort_unstable();
-                    area_keys.dedup();
-
-                    self.instances.extend_from_slice(&area_instances);
-                    non_vector_collector.extend_from_slice(&area_non_vector);
-
-                    self.text_area_cache.insert(
-                        area.cache_key,
-                        CachedTextArea {
-                            left: text_area.left,
-                            top: text_area.top,
-                            scale: text_area.scale,
-                            bounds: text_area.bounds,
-                            default_color: text_area.default_color,
-                            decorations: decorations.to_vec(),
-                            extents: area.extents,
-                            atlas_generation: atlas_gen,
-                            instances: area_instances,
-                            decorated: area_decorated,
-                            distinct_keys: area_keys,
-                            non_vector_glyphs: area_non_vector,
-                            scroll,
-                            complete,
-                        },
-                    );
                 }
             }
+            if all_faces_available && let Some((key, revision)) = slot {
+                self.retained.insert(
+                    key,
+                    RetainedArea {
+                        revision,
+                        atlas_generation,
+                        raster_stamp,
+                        runs,
+                    },
+                );
+            }
+            self.prepared_areas.push(PreparedArea {
+                bounds: bounds.map(|value| value as f32),
+                decorations,
+                instances: start..self.instances.len(),
+                borders,
+            });
         }
-        let occurrences = &self.text_area_occurrences;
-        self.text_area_cache.retain(|key, _| {
-            occurrences
-                .get(&key.buffer_ptr)
-                .is_some_and(|count| key.occurrence < *count)
+
+        self.retained.retain(|(id, occurrence), _| {
+            occurrences.get(id).is_some_and(|count| occurrence < count)
         });
 
-        self.raster_instances =
-            atlas.rasterize_glyphs(queue, font_system, &non_vector_collector, scroll);
+        let (raster_instances, raster_keys, unavailable) =
+            atlas.rasterize_glyphs(queue, host, &raster, scroll);
+        self.retryable_failure |= unavailable || !self.overflowed.is_empty();
+        self.raster_instances = raster_instances;
+        self.raster_keys = raster_keys;
+        self.raster_stamp = raster_stamp;
+        self.raster_generation = atlas.raster_generation();
         self.raster_bind_group = if self.raster_instances.is_empty() {
             None
         } else {
             atlas.raster_bind_group().cloned()
         };
         self.raster_glyphs_to_render = self.raster_instances.len() as u32;
-        if all_direct_hits
-            && previous_glyph_count as usize == self.instances.len()
+        if previous_glyph_count as usize == self.instances.len()
             && instance_stream_unchanged(&self.instances, &previous_instances)
         {
             self.glyphs_to_render = previous_glyph_count;
         }
-        self.prepared_atlas_generation = atlas_gen;
+        self.prepared_atlas_generation = atlas_generation;
         self.frame_view = Some(viewport.into());
         self.pending_emission = true;
-        self.last_prepare_stats = prepare_stats;
+        self.last_prepare_stats = stats;
         Ok(())
     }
 
@@ -1175,7 +831,7 @@ impl TextRenderer {
     /// Record again if the atlas layout or viewport has changed.
     pub fn replay(
         &mut self,
-        atlas: &mut TextAtlas,
+        atlas: &mut TextAtlas<K>,
         viewport: &Viewport,
     ) -> Result<(), RenderError> {
         let frame = atlas.collecting_frame();
@@ -1185,29 +841,19 @@ impl TextRenderer {
         {
             return Err(RenderError::RemovedFromAtlas);
         }
-        if self.recorded_frame == Some(frame) {
-            return Ok(());
+        for key in &self.overflowed {
+            atlas.resolve(key);
         }
-        if self
-            .raster_bind_group
-            .as_ref()
-            .is_some_and(|binding| atlas.raster_bind_group() != Some(binding))
+        if self.retryable_failure
+            || self.raster_stamp != atlas.raster_stamp()
+            || (!self.raster_keys.is_empty() && self.raster_generation != atlas.raster_generation())
+            || !atlas.mark_raster_used(&self.raster_keys)
+            || self.fill_keys.iter().any(|key| !atlas.mark_used(key))
         {
             return Err(RenderError::RemovedFromAtlas);
         }
-        // Charge failed appends to this epoch even when every stream is
-        // replayed, so pressure-based compaction can recover the space.
-        for key in &self.overflowed {
-            if !atlas.retry_overflow(key) {
-                return Err(RenderError::RemovedFromAtlas);
-            }
-        }
-        if self.text_area_cache.values().any(|area| {
-            area.distinct_keys
-                .iter()
-                .any(|key| !self.overflowed.contains(key) && atlas.glyph_mark_used(key).is_none())
-        }) {
-            return Err(RenderError::RemovedFromAtlas);
+        if self.recorded_frame == Some(frame) {
+            return Ok(());
         }
         atlas.add_participant();
         self.recorded_frame = Some(frame);
@@ -1215,66 +861,61 @@ impl TextRenderer {
         Ok(())
     }
 
-    pub(crate) fn is_recorded(&self, atlas: &TextAtlas, frame: u64) -> bool {
+    pub(crate) fn is_recorded(&self, atlas: &TextAtlas<K>, frame: u64) -> bool {
         self.atlas_id == atlas.id() && self.recorded_frame == Some(frame) && self.pending_emission
     }
 
     pub(crate) fn border_requirements(
         &self,
-        atlas: &TextAtlas,
-        requirements: &mut FxHashMap<GlyphKey, BorderCapacity>,
+        requirements: &mut FxHashMap<OutlineKey, BorderCapacity>,
     ) {
-        for (key, _) in &self.ordered_areas {
-            let area = &self.text_area_cache[key];
+        for area in &self.prepared_areas {
             let Some(radius) = widest_spread(&area.decorations) else {
                 continue;
             };
-            for (instance, mono) in area.instances.iter().zip(&area.decorated) {
-                if *mono
-                    && let Some((key, units)) =
-                        bordered_key_for(atlas, &area.distinct_keys, instance.glyph_offset)
-                {
-                    requirements
-                        .entry(key)
-                        .or_default()
-                        .extend(instance.ppem, radius, units);
+            for (instance, border) in self.instances[area.instances.clone()]
+                .iter()
+                .zip(&area.borders)
+            {
+                if let Some((key, units)) = border {
+                    requirements.entry(key.clone()).or_default().extend(
+                        instance.ppem,
+                        radius,
+                        *units,
+                    );
                 }
             }
         }
     }
 
-    pub(crate) fn emit(&mut self, device: &Device, queue: &Queue, atlas: &mut TextAtlas) {
+    pub(crate) fn emit(&mut self, device: &Device, queue: &Queue, atlas: &mut TextAtlas<K>) {
         let FrameView { scroll, .. } = self.frame_view.expect("recorded viewport");
         let previous_border_instances = std::mem::take(&mut self.border_instances);
         self.draws.clear();
         self.pending_blurs.clear();
         let mut border_uniforms = Vec::new();
         let bordered_frame = self
-            .text_area_cache
-            .values()
+            .prepared_areas
+            .iter()
             .any(|area| !area.decorations.is_empty());
-        let mut normal_end = 0;
-        for (key, area_bounds) in &self.ordered_areas {
-            let area = &self.text_area_cache[key];
+        for area in &self.prepared_areas {
             let decorations = &area.decorations;
             let ring = decorations
                 .first()
                 .filter(|d| d.mode == DecorationMode::Ring)
                 .copied();
-            let normal_start = normal_end;
-            normal_end += area.instances.len() as u32;
+            let normal_start = area.instances.start as u32;
+            let normal_end = area.instances.end as u32;
             let border_start = self.border_instances.len() as u32;
             let mut decorated_for_runs = Vec::new();
             if let Some(radius) = widest_spread(decorations) {
-                for (instance, mono) in area.instances.iter().zip(&area.decorated) {
-                    let descriptor = if *mono {
-                        bordered_key_for(atlas, &area.distinct_keys, instance.glyph_offset)
-                            .and_then(|(key, units)| {
-                                atlas.border_descriptor(&key, instance.ppem, radius, units)
-                            })
-                    } else {
-                        None
-                    };
+                for (instance, border) in self.instances[area.instances.clone()]
+                    .iter()
+                    .zip(&area.borders)
+                {
+                    let descriptor = border.as_ref().and_then(|(key, units)| {
+                        atlas.border_descriptor(key, instance.ppem, radius, *units)
+                    });
                     if ring.is_some() {
                         decorated_for_runs.push(descriptor.is_some());
                     }
@@ -1328,7 +969,7 @@ impl TextRenderer {
                             };
                             let Some(geometry) = crate::blur::BlurGeometry::new(
                                 glyph_bounds,
-                                *area_bounds,
+                                area.bounds,
                                 decoration.offset,
                                 decoration.blur,
                                 support,
@@ -1354,7 +995,8 @@ impl TextRenderer {
                         }
                     } else {
                         let uniform_offset = border_uniforms.len() as u32;
-                        border_uniforms.push(BorderUniform::of(atlas, decoration));
+                        border_uniforms
+                            .push(BorderUniform::of(atlas.paint(decoration.color), decoration));
                         self.draws.push(OrderedDraw {
                             stream: DrawStream::Border,
                             range: border_start..border_end,
@@ -1384,7 +1026,7 @@ impl TextRenderer {
                 // normally, and the runs interleave to preserve glyph order.
                 Some(ring) => {
                     let uniform_offset = border_uniforms.len() as u32;
-                    border_uniforms.push(BorderUniform::of(atlas, &ring));
+                    border_uniforms.push(BorderUniform::of(atlas.paint(ring.color), &ring));
                     for (covered, normal_range, ring_range) in decoration_runs(&decorated_for_runs)
                     {
                         if covered {
@@ -1426,7 +1068,7 @@ impl TextRenderer {
         device: &Device,
         queue: &Queue,
         encoder: &mut CommandEncoder,
-        atlas: &TextAtlas,
+        atlas: &TextAtlas<K>,
     ) {
         self.prepared_uploaded_bytes = atlas.uploaded_bytes();
         let FrameView {
@@ -1512,7 +1154,7 @@ impl TextRenderer {
         &mut self,
         device: &Device,
         queue: &Queue,
-        atlas: &TextAtlas,
+        atlas: &TextAtlas<K>,
         uniforms: &[BorderUniform],
         upload_instances: bool,
     ) {
@@ -1632,34 +1274,25 @@ impl TextRenderer {
 
     /// Prepares all of the provided text areas for rendering.
     #[allow(clippy::too_many_arguments)] // matches cryoglyph's API
-    pub fn prepare<'a>(
+    pub fn prepare<'a, H: TextHost<RasterToken = T, ImageKey = K, Source: 'a>>(
         &mut self,
         device: &Device,
         queue: &Queue,
         encoder: &mut CommandEncoder,
-        font_system: &mut cosmic_text::FontSystem,
-        atlas: &mut TextAtlas,
+        host: &mut H,
+        atlas: &mut TextAtlas<K>,
         viewport: &Viewport,
-        text_areas: impl IntoIterator<Item = TextArea<'a>>,
-        cache: &mut cosmic_text::SwashCache,
+        text_areas: impl IntoIterator<Item = TextArea<'a, H::Source>>,
     ) -> Result<(), PrepareError> {
         self.prepare_with_depth(
-            device,
-            queue,
-            encoder,
-            font_system,
-            atlas,
-            viewport,
-            text_areas,
-            cache,
-            zero_depth,
+            device, queue, encoder, host, atlas, viewport, text_areas, zero_depth,
         )
     }
 
     /// Renders all layouts that were previously provided to `prepare`.
     pub fn render(
         &self,
-        atlas: &TextAtlas,
+        atlas: &TextAtlas<K>,
         viewport: &Viewport,
         pass: &mut RenderPass<'_>,
     ) -> Result<(), RenderError> {
@@ -1785,18 +1418,27 @@ fn clipped_bounds(bounds: TextBounds, resolution: crate::types::Resolution) -> [
 /// decorations reach further. `extents.top` widens the top edge and
 /// `extents.bottom` the bottom, independently - a downward shadow must not
 /// resurrect a run above the viewport.
-fn run_is_visible(
-    top: f32,
+fn coverage_visible(
+    coverage: Option<[f32; 4]>,
+    origin: [f32; 2],
     scale: f32,
-    scroll_y: f32,
-    run: &cosmic_text::LayoutRun,
-    bounds_min_y: i32,
-    bounds_max_y: i32,
+    scroll: [f32; 2],
+    bounds: [i32; 4],
     extents: DecorationExtents,
 ) -> bool {
-    let start_y = top + run.line_top * scale + scroll_y;
-    let end_y = start_y + run.line_height * scale;
-    start_y - extents.top <= bounds_max_y as f32 && bounds_min_y as f32 <= end_y + extents.bottom
+    coverage.is_none_or(|[left, top, right, bottom]| {
+        vector_rect_visible(
+            [
+                origin[0] + left * scale,
+                origin[1] + top * scale,
+                (right - left) * scale,
+                (bottom - top) * scale,
+            ],
+            scroll,
+            bounds,
+            extents,
+        )
+    })
 }
 
 fn vector_rect_visible(
@@ -1817,66 +1459,8 @@ fn vector_rect_visible(
         && y - extents.top - SLACK <= bounds[3] as f32
 }
 
-/// Classify a placement-valid cache hit. `Direct` when nothing about the
-/// placement changed; `ReCull` when the cached candidate set is complete and
-/// can be shifted/re-culled (raster candidates forbid a left/top shift
-/// because `LayoutGlyph::physical` recomputes integer placement and subpixel
-/// bins from the origin); `Miss` otherwise.
-fn classify_placement(
-    dx: f32,
-    dy: f32,
-    scroll_matches: bool,
-    complete: bool,
-    has_raster_candidates: bool,
-) -> PlacementClass {
-    if dx == 0.0 && dy == 0.0 && scroll_matches {
-        return PlacementClass::Direct;
-    }
-    if complete && (!has_raster_candidates || (dx == 0.0 && dy == 0.0)) {
-        return PlacementClass::ReCull;
-    }
-    PlacementClass::Miss
-}
-
-/// Re-cull cached instances after a placement change. `decorated` is filtered
-/// in lockstep so it stays parallel to the surviving instances - the run
-/// splitter depends on that correspondence.
-#[allow(clippy::too_many_arguments)]
-fn re_cull_vector_instances(
-    instances: &[GlyphInstance],
-    decorated: &[bool],
-    complete: bool,
-    dx: f32,
-    dy: f32,
-    scroll: [f32; 2],
-    bounds: [i32; 4],
-    extents: DecorationExtents,
-) -> (Vec<GlyphInstance>, Vec<bool>, bool) {
-    let mut visible = Vec::with_capacity(instances.len());
-    let mut visible_decorated = Vec::with_capacity(instances.len());
-    let mut complete = complete;
-    for (index, instance) in instances.iter().enumerate() {
-        let mut adjusted = *instance;
-        adjusted.screen_rect[0] += dx;
-        adjusted.screen_rect[1] += dy;
-        if vector_rect_visible(adjusted.screen_rect, scroll, bounds, extents) {
-            visible.push(adjusted);
-            visible_decorated.push(decorated.get(index).copied().unwrap_or(false));
-        } else {
-            complete = false;
-        }
-    }
-    (visible, visible_decorated, complete)
-}
-
-/// Convert a cosmic_text Color to normalized [f32; 4].
-pub(crate) fn color_to_f32(c: cosmic_text::Color) -> [f32; 4] {
-    [
-        c.r() as f32 / 255.0,
-        c.g() as f32 / 255.0,
-        c.b() as f32 / 255.0,
-        c.a() as f32 / 255.0,
-    ]
+pub(crate) fn color_to_f32(color: Color) -> [f32; 4] {
+    color.0.map(|channel| f32::from(channel) / 255.0)
 }
 
 fn next_copy_buffer_size(size: u64) -> u64 {
@@ -1938,50 +1522,8 @@ mod tests {
         assert!(!border_may_skip);
     }
 
-    fn run(line_top: f32, line_height: f32) -> cosmic_text::LayoutRun<'static> {
-        cosmic_text::LayoutRun {
-            line_i: 0,
-            text: "",
-            rtl: false,
-            glyphs: &[],
-            decorations: &[],
-            line_y: 0.0,
-            line_top,
-            line_height,
-            line_w: 0.0,
-        }
-    }
-
     fn no_extents() -> DecorationExtents {
         DecorationExtents::default()
-    }
-
-    #[test]
-    fn run_visibility_applies_fractional_and_negative_scroll_at_inclusive_edges() {
-        let layout_run = run(10.0, 5.0);
-        let e = no_extents();
-        assert!(run_is_visible(0.0, 1.0, -15.0, &layout_run, 0, 10, e));
-        assert!(run_is_visible(0.5, 1.0, -10.5, &layout_run, 0, 5, e));
-        assert!(!run_is_visible(0.0, 1.0, -15.1, &layout_run, 0, 10, e));
-    }
-
-    /// A run pushed off the top by scroll must be revived by an UPWARD
-    /// decoration reach, not by a downward one. A single scalar margin
-    /// cannot tell those apart.
-    #[test]
-    fn run_visibility_uses_the_side_the_decoration_actually_reaches() {
-        let layout_run = run(10.0, 5.0);
-        let up = DecorationExtents {
-            bottom: 4.0,
-            ..DecorationExtents::default()
-        };
-        let down = DecorationExtents {
-            top: 4.0,
-            ..DecorationExtents::default()
-        };
-        // Run sits just above the bounds: only `bottom` reach can save it.
-        assert!(!run_is_visible(0.0, 1.0, -17.0, &layout_run, 0, 10, down));
-        assert!(run_is_visible(0.0, 1.0, -17.0, &layout_run, 0, 10, up));
     }
 
     #[test]
@@ -2021,113 +1563,6 @@ mod tests {
         assert!(!vector_rect_visible(rect, scroll, bounds, left));
     }
 
-    #[test]
-    fn placement_classification_covers_all_transitions() {
-        use PlacementClass::{Direct, Miss, ReCull};
-        // Exact placement: direct hit regardless of completeness or raster.
-        assert!(matches!(
-            classify_placement(0.0, 0.0, true, false, true),
-            Direct
-        ));
-        // Scroll-only change: re-cull, even with raster candidates.
-        assert!(matches!(
-            classify_placement(0.0, 0.0, false, true, true),
-            ReCull
-        ));
-        // Position change, complete, vector-only: re-cull.
-        assert!(matches!(
-            classify_placement(2.5, -1.0, true, true, false),
-            ReCull
-        ));
-        // Position change with raster candidates: miss.
-        assert!(matches!(
-            classify_placement(0.0, 1.0, true, true, true),
-            Miss
-        ));
-        // Incomplete cache: any placement change is a miss.
-        assert!(matches!(
-            classify_placement(1.0, 0.0, true, false, false),
-            Miss
-        ));
-        assert!(matches!(
-            classify_placement(0.0, 0.0, false, false, false),
-            Miss
-        ));
-    }
-
-    #[test]
-    fn re_cull_keeps_completeness_only_when_every_vector_survives() {
-        let instance = GlyphInstance {
-            screen_rect: [2.0, 2.0, 2.0, 2.0],
-            color: [0.0; 4],
-            glyph_offset: 0,
-            cmd_texels: 0,
-            clip: sluggrs::UNBOUNDED_CLIP,
-            depth: 0.0,
-            ppem: 0.0,
-        };
-        let (visible, decorated, complete) = re_cull_vector_instances(
-            &[instance],
-            &[true],
-            true,
-            1.5,
-            -0.5,
-            [0.0, 0.0],
-            [0, 0, 10, 10],
-            no_extents(),
-        );
-        assert!(complete);
-        assert_eq!(visible[0].screen_rect[..2], [3.5, 1.5]);
-        assert_eq!(decorated, vec![true], "flags follow their instances");
-
-        let (visible, decorated, complete) = re_cull_vector_instances(
-            &[instance],
-            &[true],
-            true,
-            -10.0,
-            0.0,
-            [0.0, 0.0],
-            [0, 0, 10, 10],
-            no_extents(),
-        );
-        assert!(visible.is_empty());
-        assert!(decorated.is_empty(), "a culled instance drops its flag");
-        assert!(!complete);
-    }
-
-    /// The flags must stay parallel to the surviving instances, or the run
-    /// splitter pairs a COLR glyph with a ring range.
-    #[test]
-    fn re_cull_keeps_flags_aligned_when_some_instances_die() {
-        let at = |x: f32| GlyphInstance {
-            screen_rect: [x, 2.0, 2.0, 2.0],
-            color: [0.0; 4],
-            glyph_offset: 0,
-            cmd_texels: 0,
-            clip: sluggrs::UNBOUNDED_CLIP,
-            depth: 0.0,
-            ppem: 0.0,
-        };
-        // The middle instance is far off to the left and will be culled.
-        let instances = [at(2.0), at(-500.0), at(4.0)];
-        let (visible, decorated, complete) = re_cull_vector_instances(
-            &instances,
-            &[true, false, true],
-            true,
-            0.0,
-            0.0,
-            [0.0, 0.0],
-            [0, 0, 10, 10],
-            no_extents(),
-        );
-        assert_eq!(visible.len(), 2);
-        assert_eq!(decorated, vec![true, true]);
-        assert!(!complete);
-    }
-
-    /// Runs must alternate in glyph order rather than grouping all covered
-    /// instances together, and the ring ranges must index the decoration
-    /// stream, which holds only the covered subset.
     #[test]
     fn decoration_runs_preserve_glyph_order() {
         let runs = decoration_runs(&[true, true, false, true, false, false]);
