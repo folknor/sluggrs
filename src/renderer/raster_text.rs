@@ -365,13 +365,14 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
         let mut instances = Vec::new();
         let mut keys = Vec::new();
         memory.begin_record();
-        // The image that triggered a repack. The host may be unable to
-        // produce it a second time.
-        let mut held: Option<(&K, RasterImage)> = None;
-        // Index placements only if a newly produced bitmap is clipped.
-        // Upload it now if needed later, without staging a stream of pixels.
+        // Preserve visible packing order. Hold a clipped miss only if it
+        // becomes visible later, and always keep the image forcing a repack.
+        // Allow one large image alone. Beyond the budget, fall back to
+        // requesting pixels at first visible use as for a later frame.
+        const DEFERRED_BYTES: usize = 16 * 1024 * 1024;
+        let mut deferred: FxHashMap<&K, RasterImage> = FxHashMap::default();
+        let mut deferred_bytes = 0usize;
         let mut occurrences = None;
-        let mut reserved = Vec::new();
         // Only entries predating this stream can be reclaimed. Growth or a
         // single repack discards all of them, even if this stream cannot fit.
         let mut may_repack = !self.glyph_cache.is_empty();
@@ -403,8 +404,11 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
                         }
                         _ => {}
                     }
-                    let image = match held.take_if(|(held_key, _)| *held_key == key) {
-                        Some((_, image)) => image,
+                    let image = match deferred.remove(key) {
+                        Some(image) => {
+                            deferred_bytes -= image.pixels.capacity();
+                            image
+                        }
                         None => match host.raster_image(key) {
                             RasterResult::Image(image) => image,
                             RasterResult::Empty => {
@@ -437,9 +441,15 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
                         size: image.size,
                         bearing: image.bearing,
                     };
-                    let placement = nv.visible_placement(image.size, image.bearing, scroll);
-                    if placement.is_none() {
+                    let Some(placement) = nv.visible_placement(image.size, image.bearing, scroll)
+                    else {
                         memory.learn(key, clipped);
+                        let bytes = image.pixels.capacity();
+                        if !deferred.is_empty()
+                            && bytes > DEFERRED_BYTES.saturating_sub(deferred_bytes)
+                        {
+                            continue;
+                        }
                         let by_key = occurrences.get_or_insert_with(|| {
                             let mut index = FxHashMap::default();
                             for glyph in glyphs {
@@ -450,14 +460,16 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
                             }
                             index
                         });
-                        if !by_key[key].iter().any(|other| {
+                        if by_key[key].iter().any(|other| {
                             other
                                 .visible_placement(image.size, image.bearing, scroll)
                                 .is_some()
                         }) {
-                            continue;
+                            deferred_bytes += bytes;
+                            deferred.insert(key, image);
                         }
-                    }
+                        continue;
+                    };
 
                     let mut grew = false;
                     let (ax, ay) = match self.packer.allocate(w, h) {
@@ -474,17 +486,16 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
                         None => {
                             if may_repack {
                                 may_repack = false;
-                                // Count both emitted keys and images uploaded
-                                // ahead of their first visible occurrence.
-                                let used: HashSet<_> =
-                                    keys.iter().chain(reserved.iter().copied()).collect();
+                                // Deferred images have no slots yet.
+                                let used: HashSet<_> = keys.iter().collect();
                                 if used.len() < self.glyph_cache.len() {
                                     // Already prepared renderers keep the old binding.
                                     self.replace_texture(self.atlas_size);
                                     // Let clipped occurrences of this key pass
                                     // without consuming the held pixels.
                                     memory.learn(key, clipped);
-                                    held = Some((key, image));
+                                    deferred_bytes += image.pixels.capacity();
+                                    deferred.insert(key, image);
                                     continue 'restart;
                                 }
                             }
@@ -534,12 +545,6 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
                     if grew {
                         continue 'restart;
                     }
-                    let Some(placement) = placement else {
-                        if may_repack {
-                            reserved.push(key);
-                        }
-                        continue;
-                    };
                     (cached, placement)
                 };
 

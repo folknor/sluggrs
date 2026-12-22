@@ -548,6 +548,53 @@ fn clipped_then_visible_bitmap_uses_one_shot_image_in_paint_order() {
 
 #[test]
 #[ignore = "Requires GPU or software renderer (wgpu adapter)"]
+fn clipped_first_use_preserves_visible_bitmap_packing_order() {
+    let mut gpu = Fixture::with_limit(1024);
+    let mut host = Host {
+        ready: true,
+        one_shot_image: Some(1),
+        ..Default::default()
+    };
+    // B and C fit side by side, with A below at y=601. Packing the
+    // clipped A first would put C at y=601, where it cannot fit.
+    for (key, size, color) in [
+        (1, [600, 400], [255, 0, 0, 255]),
+        (2, [400, 600], [0, 255, 0, 255]),
+        (3, [600, 600], [0, 0, 255, 255]),
+    ] {
+        let pixels = vec![color; (size[0] * size[1]) as usize];
+        host.images.insert(key, (size, pixels));
+    }
+    gpu.atlas.set_raster_stamp(Some(RasterStamp {
+        namespace: 1,
+        generation: 0,
+    }));
+    gpu.atlas.begin_frame();
+    gpu.record(
+        &mut host,
+        [
+            area(&[mask(1)], None, 800.0),
+            area(&[mask(2)], None, 0.0),
+            area(&[mask(3)], None, 200.0),
+            area(&[mask(1)], None, 400.0),
+        ],
+        |_| 0.5,
+    );
+    assert_eq!(host.image_requests, [1, 2, 3]);
+    let pixels = render_frame(&mut gpu);
+    assert_eq!(pixels[100 * 800 + 100], [0, 255, 0, 255]);
+    assert_eq!(pixels[100 * 800 + 300], [255, 0, 0, 255]);
+    assert_eq!(pixels[100 * 800 + 500], [0, 0, 255, 255]);
+
+    gpu.atlas.begin_frame();
+    gpu.renderer
+        .replay(&mut gpu.atlas, &gpu.viewport)
+        .expect("all three visible bitmaps fit");
+    assert!(render_frame(&mut gpu) == pixels);
+}
+
+#[test]
+#[ignore = "Requires GPU or software renderer (wgpu adapter)"]
 fn clipped_bitmaps_are_produced_once() {
     let mut gpu = Fixture::with_limit(1024);
     let mut host = Host {

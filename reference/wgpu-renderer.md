@@ -162,9 +162,11 @@ Each renderer selects a raster pipeline for its multisample and depth/stencil
 settings. The texture and the cache of packed images remain shared. Bitmaps
 that share no area with the clip are culled before packing once bearings
 are known. On a cold miss with a clipped first occurrence, the renderer
-checks other placements of the same key. If any are visible, it packs the
-image immediately and emits vertices only at visible positions in paint
-order. Texture growth or repacking can still require another request.
+can hold the pixels until the first visible placement of the same key.
+This preserves visible packing order. It defers up to 16 MiB of pixel
+buffers or one larger image alone. Additional images can require a second
+request, as can texture growth and repacking. The image triggering a
+repack is kept across the restart even if it exceeds that budget.
 If the texture is at its maximum size and stale entries occupy space,
 packing can restart once with a fresh texture of the same size,
 keeping the image that triggered it. A stream that still cannot fit draws
