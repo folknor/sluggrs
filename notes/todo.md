@@ -2,56 +2,16 @@
 
 ## Decorations (outline, shadow, ring, blur)
 
-Shipped. The open holes and recorded trade-offs:
+The [renderer reference](../reference/wgpu-renderer.md) describes the
+depth and narrow-border trade-offs and the required mask submission order.
 
-- [ ] **Blur across depths** - a filtered shadow over an area whose glyphs
-  sit at DIFFERENT depths is split into one mask per depth, so each is
-  occluded at its own depth. Where two partitions' shadows overlap on
-  screen they composite source-over and read darker than a single blur of
-  the combined mask would. One composite quad carries one depth, so both
-  properties cannot hold; occlusion was judged the more visible error.
-  Partitions are ordered farthest-first so the result is deterministic.
-- [ ] **Unenforced encoder contract** - a caller who submits a different
-  encoder than the one blur masks were encoded into gets silently empty
-  shadows and no error.
-- [ ] **Solid underlay overlap at narrow borders** - the solid underlay is
-  not an exact disjoint partition where BOTH coverages are partial:
-  `f + o(1-f)` can exceed `o`. Under an idealized shared distance ramp,
-  `spread >= 1` physical pixel guarantees `o = 1` wherever `f > 0`, but
-  that bound does not transfer strictly to the shipped shaders (analytic
-  ray coverage plus extra samples on one side, approximate Euclidean
-  boundary distance on the other). The artifact concentrates at narrow
-  borders; the ideal threshold is one physical pixel times
-  `TextArea::scale`.
+- [ ] **Unenforced encoder contract** - dropping the mask commands silently
+  loses the shadow. Enforcing submission would require host API changes.
+- [ ] **Solid underlay overlap** - investigate excess coverage where both
+  fill and outer edge are partial at narrow borders.
 - [Parked] WGSL `select` does not short-circuit, so the blur's
   zero-extension still issues a texture fetch for every out-of-domain tap
   and discards it. A cost, not a fault.
-
-Design rationale worth moving to `reference/` when the decorations get a
-reference doc (verify each point against the code first):
-
-- Blur is a true convolution (mask render + separable Gaussian at area
-  granularity), not a distance-field falloff. An SDF falloff is a feathered
-  dilation: counters (`e`, `a`, `8`, `@`) don't haze shut, thin stems keep
-  peak opacity, concavities (`V`, `W`, `M`) don't accumulate, and kerned
-  glyphs don't blur as one mask. A Gaussian-shaped falloff over nearest
-  distance does not fix this.
-- Ring (hollow text) emits ring and fill from ONE fragment as a disjoint
-  partition (`rgb = fill*a*f + ring*b*(o-f)`, `alpha = a*f + b*(o-f)`), and
-  the covered glyphs are omitted from the normal draw by pipeline
-  selection, not by paint. Ring-then-fill under source-over gives
-  `o - f(o-f)`, a coverage deficit at inner edges.
-- Ring constraints, each rejected at validation: at most one Ring per area,
-  Ring offset must be `[0, 0]`, and Ring must be the topmost decoration.
-- Draw order is by RUNS (COLR run, mono run, ...), never by category:
-  reordering glyphs is observable through overlap and depth/stencil.
-- Decoration lists are back-to-front like CSS `text-shadow`: the first
-  entry paints on top.
-- Culling uses directional extents per decoration (`left = max(0, r - dx)`
-  and so on), never a scalar margin; candidate-envelope validity and
-  blob-capacity validity are separate checks; fill color affects coverage
-  through stem darkening, so it is not paint-only for caching.
-
 
 ## Raster fallback atlas
 
@@ -97,6 +57,7 @@ worked out by hand against `RowPacker` and the restart loop in
   each prepare repacks and discards the other's. The output is right, but
   every frame allocates a full-size texture and rasterizes again. Needs
   multiple atlas pages.
+
 ## CPU - Cold path
 
 Baseline: 92 glyphs, ~1.8ms cold prepare on RTX 3080.
@@ -129,24 +90,22 @@ dominated by compositor/surface, not text math.
   coverage analytically, or reduce to 2 samples. Up to 3-4x GPU at small
   ppem. Large effort.
 
-- [ ] Texture fetch audit - verify no redundant loads in curve inner loop
-- [ ] Branch divergence assessment - `abs(a.y) < 0.25` warp divergence
-  between linear and quadratic paths. Confirm with Nsight/RGP if available.
+- [x] Audited the WGSL curve loops. Each fill ray reads one packed
+  reference, then three words of control points only after the range tests.
+  The driver may already have eliminated unused loads.
+- [ ] Profile divergence at the exact-zero linear fallback on GPU hardware
+  with shader profiling tools.
 
 ### Correctness / reference sync
 
-- [ ] **Diff against Slug reference** - check for upstream changes since
-  translation. Key areas:
-  - CalcRootCode: reference uses bitwise sign extraction (`asuint(y) >> 31`,
-    single LOP3 on NVIDIA). Ours uses `select()`. Verify naga SPIR-V
-    equivalence or switch to bitcast.
-  - Dilation: reference uses dynamic vertex-shader dilation via inverse
-    Jacobian. We use fixed 0.5px - compare quality and performance.
+- [x] Compared with the local Slug HLSL checkout at `e8c5f6d`. Sign bits
+  differ from comparisons for negative zero. Keep the comparison and test
+  all eight root codes on the GPU. The reference transforms dilation with
+  the MVP matrix. Our axis-aligned quads use half a pixel plus the active
+  tap offset. General transforms remain a separate project.
 
 ### Not worth pursuing
 
-- Band split (dual-sort) - Lengyel removed it; hurts small text
-- Supersampling - removed from reference; dilation handles it
 - Compute shader rewrite - fundamentally different architecture, not
   compatible with render-pass integration
 - Zero dilation for large text (48ppem+) - rejected: the AA support band

@@ -37,22 +37,6 @@ within the submitted frame and compares the revision inside that slot. Area
 submission order controls drawing. Anonymous areas rebuild their descriptors
 on every prepare and still have ordered prepared slots.
 
-Each area draws its underlays before its fills. Fills follow run and glyph
-order across monochrome vectors, COLR and raster fallback. Ring supplies
-the fill for each covered glyph at its position in that order. COLR and
-raster glyphs remain undecorated. The renderer batches adjacent compatible
-fills and preserves the same ordering on replay. Depth and stencil tests
-still apply.
-
-A blurred shadow composites once per depth partition, split into tiles
-when the mask including Gaussian support exceeds the device texture
-limit. Composite rectangles meet without overlap. Source masks overlap
-by the kernel margins with one more texel at internal edges for bilinear
-sampling. Each tile stays on the original sampling grid. Preparation
-returns `DecorationError::BlurTooLarge` if the clipped area would require
-more than four tiles along either axis at the requested sigma. This bounds
-allocation on devices whose texture limit is close to the kernel diameter.
-
 Run top, run height, baseline and glyph positions use finite layout pixels.
 Glyph y is relative to the run baseline and increases downward. Run and
 glyph coverage bounds are source-relative and must conservatively include
@@ -76,6 +60,61 @@ still be culled. A raster restart reuses the mapped depth, and Ring, shadow
 and mask draws reuse the depth of their fill. Replay keeps the stream's
 already resolved depths. Vector upload reuse compares the resulting instance
 streams.
+
+## Decoration order and coverage
+
+Each area draws its underlays before its fills. Fills follow run and glyph
+order across monochrome vectors, COLR and raster fallback. Ring supplies
+the fill for each covered glyph at its position in that order. COLR and
+raster glyphs remain undecorated. The renderer batches adjacent compatible
+fills and preserves the same ordering on replay. Depth and stencil tests
+still apply.
+
+The first decoration paints on top. The renderer walks the list in
+reverse, keeping filtered and solid underlays in the same sequence.
+For a Ring, the renderer selects a combined fill and border draw at the
+glyph's normal position in the fill order. A valid list has at most one
+Ring, first, with zero offset and zero blur. A blurred shadow also requires
+zero spread.
+
+For fill coverage `f` and outer coverage `o`, Ring assigns `f` to the fill
+and `max(o - f, 0)` to the ring. It multiplies each by its paint alpha and
+adds the premultiplied contributions in one fragment. Stem darkening can
+raise `f` above `o`, hence the clamp. With opaque paints and `o >= f`,
+drawing the ring and then the fill separately would lose `f * (o - f)`
+coverage. A Solid underlay instead covers the whole outer shape. Its
+combined opaque coverage is `f + o * (1 - f)`, which can exceed `o` at
+narrow borders where both coverages are partial.
+
+Culling takes the largest reach in each direction. A decoration with
+physical radius `r` and horizontal offset `dx` extends left by
+`max(0, r - dx)` and right by `max(0, r + dx)`. The vertical rule uses
+`dy`. A retained candidate still needs a separate capacity check for its
+border geometry. Fill brightness affects stem darkening and therefore the
+coverage used by the ring and shadow mask.
+
+### Filtered shadows
+
+A separable Gaussian filters a rendered area mask. This lets nearby stems
+contribute to the same pixel, softens thin strokes and fills in counters
+as sigma grows. A falloff based only on the nearest outline misses these
+contributions. Submit the commands that build and filter the mask before
+the draw that samples it, either earlier in the same command buffer or in
+an earlier buffer. The renderer cannot detect a discarded command buffer.
+
+Each composite quad has one depth. Separate masks preserve occlusion at
+each glyph depth and composite in descending depth order. Overlapping
+shadows from different depths blend source-over and can look darker than
+one blur of the union.
+
+A blurred shadow composites once per depth partition, split into tiles
+when the mask including Gaussian support exceeds the device texture
+limit. Composite rectangles meet without overlap. Source masks overlap
+by the kernel margins with one more texel at internal edges for bilinear
+sampling. Each tile stays on the original sampling grid. Preparation
+returns `DecorationError::BlurTooLarge` if the clipped area would require
+more than four tiles along either axis at the requested sigma. This bounds
+allocation on devices whose texture limit is close to the kernel diameter.
 
 ## Face and raster providers
 
@@ -126,8 +165,8 @@ are known. On a cold miss with a clipped first occurrence, the renderer
 checks other placements of the same key. If any are visible, it packs the
 image immediately and emits vertices only at visible positions in paint
 order. Texture growth or repacking can still require another request.
-If the texture is at its maximum size and stale entries occupy
-space, packing can restart once with a fresh texture of the same size,
+If the texture is at its maximum size and stale entries occupy space,
+packing can restart once with a fresh texture of the same size,
 keeping the image that triggered it. A stream that still cannot fit draws
 the glyphs that fit and refuses replay, allowing the next prepare to retry.
 

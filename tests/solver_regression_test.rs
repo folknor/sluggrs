@@ -232,3 +232,32 @@ fn fs_radial() -> @location(0) vec4<f32> {
     );
     assert!(coverage > 0.99, "radial gradient witness failed");
 }
+
+#[test]
+#[ignore = "Requires GPU or software renderer (wgpu adapter)"]
+fn root_eligibility_treats_signed_zero_as_a_shared_endpoint() {
+    let (device, queue) = common::create_test_device();
+    let mut data = glyph_data(Axis::Horizontal);
+    // Supply negative zero at runtime in the unused half of the band header.
+    data[9] = (-0.0_f32).to_bits() as i32;
+    let source = format!(
+        "{SIMPLE_SHADER_WGSL}\n{}",
+        r"
+@fragment
+fn fs_root_code() -> @location(0) vec4<f32> {
+    let zero = bitcast<f32>(atlas[9]);
+    for (var i = 0u; i < 8u; i++) {
+        let y = select(vec3<f32>(zero), vec3<f32>(-1.0),
+                       (vec3<u32>(i) & vec3<u32>(1u, 2u, 4u)) != vec3<u32>(0u));
+        let expected = (0x2E74u >> i) & 0x0101u;
+        if calc_root_code(y.x, y.y, y.z) != expected {
+            return vec4<f32>(0.0);
+        }
+    }
+    return vec4<f32>(1.0);
+}
+",
+    );
+    let coverage = common::render_coverage(&device, &queue, "fs_root_code", source, &data);
+    assert!(coverage > 0.99, "signed zero changed root eligibility");
+}

@@ -67,7 +67,7 @@ fn vs_border(instance: GlyphInstance, @builtin(vertex_index) vid: u32) -> Border
         bitcast<f32>(atlas[fill_raw + 4u]), bitcast<f32>(atlas[fill_raw + 5u]),
         bitcast<f32>(atlas[fill_raw + 6u]), bitcast<f32>(atlas[fill_raw + 7u]),
     );
-    let fill_band_max = read_texel(fill_offset + GLYPH_HEADER_TEXELS - 1u).xy;
+    let fill_band_max = read_pair(fill_offset + GLYPH_HEADER_TEXELS - 1u);
     output.fill_glyph = vec4<i32>(
         i32(fill_offset + GLYPH_HEADER_TEXELS),
         fill_band_max.x,
@@ -117,11 +117,11 @@ fn border_curve(base: u32, index: u32) -> mat3x2<f32> {
 
 fn winding_curve(base: u32, index: u32) -> mat3x2<f32> {
     let first = read_texel(base + index * 2u);
-    let last = read_texel(base + index * 2u + 1u);
+    let last = read_pair(base + index * 2u + 1u);
     return mat3x2<f32>(
         vec2<f32>(first.xy) * INV_UNITS,
         vec2<f32>(first.zw) * INV_UNITS,
-        vec2<f32>(last.xy) * INV_UNITS,
+        vec2<f32>(last) * INV_UNITS,
     );
 }
 
@@ -165,13 +165,13 @@ fn border_winding(p: vec2<f32>, descriptor: u32) -> i32 {
     let left = p.x < f32(header.w) * INV_UNITS;
     let list = decode_offset(select(header.y, header.z, left));
     for (var i = 0u; i < u32(header.x); i++) {
-        let reference = read_texel(band_base + list + i);
+        let reference = read_pair(band_base + list + i);
         let curve_offset = decode_offset(reference.x);
         let first = read_texel(band_base + curve_offset);
-        let last = read_texel(band_base + curve_offset + 1u);
+        let last = read_pair(band_base + curve_offset + 1u);
         let p0 = vec2<f32>(first.xy) * INV_UNITS;
         let p1 = vec2<f32>(first.zw) * INV_UNITS;
-        let p2 = vec2<f32>(last.xy) * INV_UNITS;
+        let p2 = vec2<f32>(last) * INV_UNITS;
         if all(p1 == p0) || all(p1 == p2) {
             if p0.y == p2.y { continue; }
             let upward = p0.y <= p.y && p.y < p2.y;

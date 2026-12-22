@@ -61,6 +61,12 @@ fn read_texel(idx: u32) -> vec4<i32> {
     return vec4<i32>(unpack_lo(ab), unpack_hi(ab), unpack_lo(cd), unpack_hi(cd));
 }
 
+// Curve endpoints and band counts occupy just the first word of a texel.
+fn read_pair(idx: u32) -> vec2<i32> {
+    let ab = atlas[idx * 2u];
+    return vec2<i32>(unpack_lo(ab), unpack_hi(ab));
+}
+
 /// Read a raw i32 directly from the flat buffer (for unpacked color data).
 fn read_raw(idx: u32) -> i32 { return atlas[idx]; }
 
@@ -155,7 +161,7 @@ fn vs_main(instance: GlyphInstance, @builtin(vertex_index) vid: u32) -> VertexOu
         bitcast<f32>(atlas[header_raw + 4u]), bitcast<f32>(atlas[header_raw + 5u]),
         bitcast<f32>(atlas[header_raw + 6u]), bitcast<f32>(atlas[header_raw + 7u]),
     );
-    let band_max = read_texel(instance.glyph.x + GLYPH_HEADER_TEXELS - 1u).xy;
+    let band_max = read_pair(instance.glyph.x + GLYPH_HEADER_TEXELS - 1u);
 
     output.texcoord = glyph_texcoord(em_rect, instance.screen_rect.zw, corner, dilation);
     output.banding = band_transform;
@@ -266,9 +272,9 @@ fn render_single(
         if f32(curve_ref.y) > render_coord_q.y || f32(curve_ref.z) < render_coord_q.y { continue; }
         let curve_offset = decode_offset(curve_ref.x);
         let raw12 = read_texel(glyph_base + curve_offset);
-        let raw3 = read_texel(glyph_base + curve_offset + 1u);
+        let raw3 = read_pair(glyph_base + curve_offset + 1u);
         let q12 = vec4<f32>(raw12) * INV_UNITS;
-        let q3 = vec2<f32>(raw3.xy) * INV_UNITS;
+        let q3 = vec2<f32>(raw3) * INV_UNITS;
         let p12 = q12 - vec4<f32>(render_coord, render_coord);
         let p3 = q3 - render_coord;
 
@@ -311,9 +317,9 @@ fn render_single(
         if f32(curve_ref.y) > render_coord_q.x || f32(curve_ref.z) < render_coord_q.x { continue; }
         let curve_offset = decode_offset(curve_ref.x);
         let raw12 = read_texel(glyph_base + curve_offset);
-        let raw3 = read_texel(glyph_base + curve_offset + 1u);
+        let raw3 = read_pair(glyph_base + curve_offset + 1u);
         let q12 = vec4<f32>(raw12) * INV_UNITS;
-        let q3 = vec2<f32>(raw3.xy) * INV_UNITS;
+        let q3 = vec2<f32>(raw3) * INV_UNITS;
         let p12 = q12 - vec4<f32>(render_coord, render_coord);
         let p3 = q3 - render_coord;
 
@@ -417,8 +423,7 @@ fn render_sub_glyph(
     ppem: f32,
 ) -> f32 {
     let header_base = blob_base + sub_offset;
-    let h0 = read_texel(header_base);
-    let band_max = vec2<i32>(h0.x, h0.y);
+    let band_max = read_pair(header_base);
     // band_transform is 4 raw i32 values at i32 indices (header_base + 1) * 2 + 2
     // They span texels 1-2 as raw (non-packed) i32 data.
     let raw_base = header_base * 2u + 2u; // skip texel 0 (2 i32s)
