@@ -269,6 +269,14 @@ is bounded by the size of the renderer's stream without relying on `trim`.
 Empty and oversized images are settled results. They do not block replay,
 since preparing again could not draw them.
 
+For a raster texture larger than the initial 1024 square, `trim` resets
+the cache after two consecutive light frames on the same texture. A frame
+is light when the number of distinct keys used by recording and replay
+is below the cached key count divided by four, rounded down. A busier
+frame or a texture replacement clears the pending trim. This lets a small
+stream alternate with a larger one without repeatedly discarding both.
+A provider stamp change still resets the cache immediately.
+
 The cosmic facade binds an atlas to one `FontSystem` and its database.
 It maps fontdb IDs to renderer face IDs, derives `wght` when the face has
 that axis and maps `FAKE_ITALIC` to synthetic italic. The facade keeps

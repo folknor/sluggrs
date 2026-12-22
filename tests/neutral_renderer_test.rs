@@ -685,6 +685,34 @@ fn raster_packing_grows_to_accommodate_alternating_streams() {
 
 #[test]
 #[ignore = "Requires GPU or software renderer (wgpu adapter)"]
+fn raster_trim_tolerates_alternating_load_then_reclaims_after_two_light_frames() {
+    let mut gpu = packing_fixture(2048);
+    let mut host = packing_host(&[[600, 600]; 8]);
+    // Eight masks fit, but the singleton uses less than a quarter of them.
+    for keys in [0..1, 1..8, 0..1, 1..8, 0..1] {
+        let seeds: Vec<_> = keys.clone().map(mask).collect();
+        record_packing(&mut gpu, &mut host, &seeds);
+        let expected: Vec<_> = keys.map(packing_alpha).collect();
+        assert_packing_pixels(&render_frame(&mut gpu), &expected);
+    }
+    assert_eq!(host.image_requests, (0..8).collect::<Vec<_>>());
+
+    gpu.atlas.begin_frame();
+    gpu.renderer
+        .replay(&mut gpu.atlas, &gpu.viewport)
+        .expect("first light frame retains the binding");
+    assert_packing_pixels(&render_frame(&mut gpu), &[packing_alpha(0)]);
+
+    gpu.atlas.begin_frame();
+    assert!(gpu.renderer.replay(&mut gpu.atlas, &gpu.viewport).is_err());
+    host.image_requests.clear();
+    gpu.record(&mut host, [packing_area(&mask(0), 0)], |_| 0.5);
+    assert_packing_pixels(&render_frame(&mut gpu), &[packing_alpha(0)]);
+    assert_eq!(host.image_requests, [0]);
+}
+
+#[test]
+#[ignore = "Requires GPU or software renderer (wgpu adapter)"]
 fn raster_packing_reuses_spare_slots_at_the_size_limit() {
     let mut gpu = packing_fixture(2048);
     let mut host = packing_host(&[[600, 600]; 10]);

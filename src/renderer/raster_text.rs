@@ -415,6 +415,7 @@ pub(crate) struct RasterState<K> {
     packer: RowPacker,
     glyph_cache: HashMap<K, CachedGlyph>,
     frame_used: HashSet<K>,
+    trim_pending: bool,
     generation: u64,
 }
 
@@ -469,6 +470,7 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
             packer: RowPacker::new(atlas_size, atlas_size),
             glyph_cache: HashMap::new(),
             frame_used: HashSet::new(),
+            trim_pending: false,
             generation: 0,
         }
     }
@@ -1013,12 +1015,15 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
     }
 
     pub fn trim(&mut self) {
-        if self.frame_used.len() < self.glyph_cache.len() / 4
-            && self.atlas_size > INITIAL_ATLAS_SIZE
-        {
+        // A light frame may just be the smaller of two alternating streams.
+        let light = self.atlas_size > INITIAL_ATLAS_SIZE
+            && self.frame_used.len() < self.glyph_cache.len() / 4;
+        if light && self.trim_pending {
             self.reset();
+        } else {
+            self.trim_pending = light;
+            self.frame_used.clear();
         }
-        self.frame_used.clear();
     }
 
     pub fn reset(&mut self) {
@@ -1033,6 +1038,7 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
 
     fn install_texture(&mut self, texture: wgpu::Texture) {
         self.generation += 1;
+        self.trim_pending = false;
         self.frame_used.clear();
         self.atlas_size = texture.width();
         self.atlas_texture = texture;
