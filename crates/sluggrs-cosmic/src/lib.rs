@@ -10,6 +10,7 @@ use rustc_hash::FxHashMap;
 use skrifa::{MetadataProvider, Tag};
 use sluggrs::VariationKey;
 use sluggrs::renderer;
+use swash::scale::Source;
 use wgpu::{CommandEncoder, DepthStencilState, Device, MultisampleState, Queue, TextureFormat};
 
 pub mod glyph_cache;
@@ -493,7 +494,7 @@ impl renderer::TextHost for CosmicHost<'_> {
     }
 
     fn raster_image(&mut self, key: &CacheKey) -> renderer::RasterResult {
-        let Some(mut image) = self.swash.get_image_uncached(self.fonts, *key) else {
+        let Some(image) = self.swash.get_image_uncached(self.fonts, *key) else {
             // Swash does not distinguish empty ink from a failed request.
             // Retrying preserves recovery, including across replayed uploads.
             return renderer::RasterResult::Unavailable;
@@ -501,22 +502,28 @@ impl renderer::TextHost for CosmicHost<'_> {
         if image.placement.width == 0 || image.placement.height == 0 {
             return renderer::RasterResult::Empty;
         }
-        let color = matches!(image.content, SwashContent::Color);
-        if color {
-            for pixel in image.data.as_chunks_mut::<4>().0 {
-                let alpha = f32::from(pixel[3]) / 255.0;
-                for channel in &mut pixel[..3] {
-                    *channel = (f32::from(*channel) * alpha) as u8;
-                }
+        renderer::RasterResult::Image(convert_raster_image(image))
+    }
+}
+
+fn convert_raster_image(mut image: cosmic_text::SwashImage) -> renderer::RasterImage {
+    let color = matches!(image.content, SwashContent::Color);
+    // Swash composites COLR layers into premultiplied RGBA. Decoded PNG
+    // strikes still have straight RGB and need premultiplication here.
+    if color && matches!(image.source, Source::ColorBitmap(_)) {
+        for pixel in image.data.as_chunks_mut::<4>().0 {
+            let alpha = f32::from(pixel[3]) / 255.0;
+            for channel in &mut pixel[..3] {
+                *channel = (f32::from(*channel) * alpha) as u8;
             }
         }
-        renderer::RasterResult::Image(renderer::RasterImage {
-            size: [image.placement.width, image.placement.height],
-            bearing: [image.placement.left, image.placement.top],
-            stride: image.placement.width as usize * if color { 4 } else { 1 },
-            color,
-            pixels: image.data,
-        })
+    }
+    renderer::RasterImage {
+        size: [image.placement.width, image.placement.height],
+        bearing: [image.placement.left, image.placement.top],
+        stride: image.placement.width as usize * if color { 4 } else { 1 },
+        color,
+        pixels: image.data,
     }
 }
 
@@ -525,6 +532,60 @@ mod tests {
     use super::*;
     use cosmic_text::{Attrs, Family, Metrics, Shaping};
     use renderer::TextHost;
+
+    #[test]
+    fn raster_fallback_preserves_premultiplied_colr_edges() {
+        let bytes = include_bytes!("../../../examples/fonts/TwemojiCOLRv0.ttf");
+        let mut db = fontdb::Database::new();
+        db.load_font_data(bytes.to_vec());
+        let id = db.faces().next().expect("Twemoji face").id;
+        let glyph = outline::char_to_glyph_id(bytes, 0, '\u{1F600}').expect("grinning face");
+        let (key, _, _) = CacheKey::new(
+            id,
+            glyph,
+            32.0,
+            (0.0, 0.0),
+            fontdb::Weight::NORMAL,
+            CacheKeyFlags::empty(),
+        );
+        let mut fonts = FontSystem::new_with_locale_and_db("en-US".into(), db);
+        let mut swash = SwashCache::new();
+        let raw = swash
+            .get_image_uncached(&mut fonts, key)
+            .expect("COLR image");
+        assert!(matches!(raw.source, Source::ColorOutline(_)));
+        let pixels = raw.data.as_chunks::<4>().0;
+        let edge = pixels
+            .iter()
+            .position(|pixel| (1..255).contains(&pixel[3]) && pixel[0] > 0)
+            .expect("partially covered color pixel");
+
+        let mut host = CosmicHost {
+            fonts: &mut fonts,
+            swash: &mut swash,
+            faces: &mut Faces::default(),
+        };
+        let renderer::RasterResult::Image(image) = host.raster_image(&key) else {
+            panic!("expected a rasterized color glyph");
+        };
+        assert!(image.color);
+        assert_eq!(image.pixels.as_chunks::<4>().0[edge], pixels[edge]);
+    }
+
+    #[test]
+    fn raster_fallback_premultiplies_color_bitmaps() {
+        let image = cosmic_text::SwashImage {
+            source: Source::ColorBitmap(swash::scale::StrikeWith::BestFit),
+            content: SwashContent::Color,
+            placement: cosmic_text::Placement {
+                width: 1,
+                height: 1,
+                ..Default::default()
+            },
+            data: vec![255, 128, 64, 128],
+        };
+        assert_eq!(convert_raster_image(image).pixels, [128, 64, 32, 128]);
+    }
 
     #[test]
     fn shaped_mark_vector_and_raster_positions_agree() {

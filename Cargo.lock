@@ -2146,6 +2146,7 @@ dependencies = [
  "rustc-hash 2.1.5",
  "skrifa 0.44.0",
  "sluggrs",
+ "swash",
  "wgpu 30.0.2",
  "wgpu-profiler",
  "winit",

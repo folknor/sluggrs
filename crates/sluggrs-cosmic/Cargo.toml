@@ -12,6 +12,8 @@ hotpath-alloc = ["hotpath", "hotpath/hotpath-alloc", "sluggrs/hotpath-alloc"]
 
 [dependencies]
 cosmic-text = { git = "https://github.com/hecrj/cosmic-text.git", rev = "6adc2364289fd241daed751948a03d0aea5a31ca" }
+# Match cosmic-text's Swash dependency to inspect the source of its color images.
+swash = { version = "0.2.6", default-features = false, features = ["scale"] }
 sluggrs = { path = "../..", features = ["wgpu"] }
 wgpu.workspace = true
 skrifa.workspace = true
