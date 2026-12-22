@@ -26,6 +26,17 @@ pub fn render_coverage(
     source: String,
     glyph_data: &[i32],
 ) -> f32 {
+    render_coverage_with_flags(device, queue, entry_point, source, glyph_data, 0)
+}
+
+pub fn render_coverage_with_flags(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    entry_point: &str,
+    source: String,
+    glyph_data: &[i32],
+    flags: u32,
+) -> f32 {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("GPU regression shader"),
         source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -130,7 +141,7 @@ pub fn render_coverage(
         contents: bytemuck::bytes_of(&Params {
             screen_size: [1.0, 1.0],
             scroll_offset: [0.0, 0.0],
-            flags: 0,
+            flags,
             ..Params::default()
         }),
         usage: wgpu::BufferUsages::UNIFORM,

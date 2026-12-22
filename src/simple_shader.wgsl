@@ -396,8 +396,13 @@ fn filtered_coverage(
     coord: vec2<f32>, pixels_per_em: vec2<f32>, band_transform: vec4<f32>,
     base: u32, band_max: vec2<i32>, ems_per_pixel: vec2<f32>, ppem: f32,
 ) -> f32 {
-    let center = render_single(coord, pixels_per_em, band_transform, base, band_max);
-    if !small_size_aa(ppem) {
+    let supersample = small_size_aa(ppem);
+    // Below the blend interval only the four offset taps contribute.
+    var center = 0.0;
+    if !supersample || ppem > 8.0 {
+        center = render_single(coord, pixels_per_em, band_transform, base, band_max);
+    }
+    if !supersample {
         return center;
     }
     let d = ems_per_pixel * SMALL_TAP_OFFSET;

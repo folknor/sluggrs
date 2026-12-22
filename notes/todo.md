@@ -83,10 +83,9 @@ dominated by compositor/surface, not text math.
 ### Optimization targets
 
 - [ ] **Small-size supersampling** - when enabled below 16 ppem,
-  `filtered_coverage` evaluates the center and four offset samples.
-  At 8 ppem and below the center has zero weight. Check generated code
-  and benchmark skipping that evaluation before exploring analytical AA.
-  The gpu bench now covers 6, 8, 8.25, 15.75 and 16 ppem. Verify pixels.
+  test skipping the zero-weight center at 8 ppem and below.
+  The gpu bench covers 6, 8, 8.25, 15.75 and 16 ppem. Check the edge
+  filter on both sides of the blend thresholds with AA on and off.
 
 - [x] Audited the WGSL curve loops. Each fill ray reads one packed
   reference, then three words of control points only after the range tests.

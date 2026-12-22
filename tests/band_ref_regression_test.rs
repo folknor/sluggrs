@@ -187,6 +187,60 @@ fn polygon(vertices: &[[f32; 2]], bounds: [f32; 4]) -> GlyphOutline {
     }
 }
 
+#[test]
+#[ignore = "Requires GPU or software renderer (wgpu adapter)"]
+fn small_size_coverage_matches_the_edge_filter_across_both_thresholds() {
+    let (device, queue) = common::create_test_device();
+    let square = polygon(
+        &[
+            [0.0, 0.0],
+            [10.0, 0.0],
+            [10.0, 10.0],
+            [0.0, 10.0],
+            [0.0, 0.0],
+        ],
+        [0.0, 0.0, 10.0, 10.0],
+    );
+    let data = glyph_data(&square, 4);
+    // Half a pixel outside the right edge, the center and both outer
+    // taps have zero coverage. The inner two each cover one third.
+    let source = format!(
+        r"{SIMPLE_SHADER_WGSL}
+@fragment
+fn fs_small_edge(input: VertexOutput) -> @location(0) vec4<f32> {{
+    let sizes = array(6.0f, 7.75f, 8.0f, 8.25f, 12.0f, 15.75f, 16.0f, 16.25f);
+    for (var i = 0u; i < 8u; i++) {{
+        let size = sizes[i];
+        let actual = filtered_coverage(vec2<f32>(10.5, 5.0), vec2<f32>(1.0),
+            input.banding, u32(input.glyph.x), input.glyph.yz, vec2<f32>(1.0), size);
+        let expected = select(0.0, (1.0 - smoothstep(8.0, 16.0, size)) / 6.0,
+            (params.flags & 1u) != 0u);
+        let inside = filtered_coverage(vec2<f32>(9.5, 5.0), vec2<f32>(1.0),
+            input.banding, u32(input.glyph.x), input.glyph.yz, vec2<f32>(1.0), size);
+        if !(abs(actual - expected) < 0.00001 && abs(inside - (1.0 - expected)) < 0.00001) {{
+            return vec4<f32>(f32(i) / 8.0);
+        }}
+    }}
+    return vec4<f32>(1.0);
+}}"
+    );
+    for flags in [0, sluggrs::SMALL_SIZE_AA] {
+        let result = common::render_coverage_with_flags(
+            &device,
+            &queue,
+            "fs_small_edge",
+            source.clone(),
+            &data,
+            flags,
+        );
+        assert!(
+            result > 0.99,
+            "flags {flags}, failed size index {}",
+            (result * 8.0).round()
+        );
+    }
+}
+
 /// Sample a closed polygon directly in font coordinates at one pixel per unit.
 fn polygon_coverage(
     device: &wgpu::Device,
