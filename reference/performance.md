@@ -4,6 +4,35 @@ Measured numbers over time, with the conditions they were measured under.
 Entries describe the commits they name and are not updated when the code
 moves on. Add a new entry instead.
 
+## Raster trim and mask uploads, 2026-12-22
+
+`brokkr bench --rounds 12 --commit a19b383 --commit 353af73 raster-pressure`
+ran on Linux with a Ryzen 9 5900X and RTX 3080 (invocation `18487884`).
+The comparison includes the two-frame trim rule and row-wise expansion of
+mask bytes into RGBA texels. The synthetic provider generates each 600x600
+mask with a deterministic per-pixel loop. The atlas limit is 2048 square.
+Times are medians of per-run means from recording through queue completion,
+excluding the seed frame and without drawing.
+
+| Workload | Frames | Before (us) | After (us) | Faster pairs |
+| --- | ---: | ---: | ---: | ---: |
+| Alternate one and seven masks | 11 | 3504 | 491 | 12/12 |
+| Alternate one and four masks | 11 | 352 | 312 | 11/12 |
+| Alternate five and five masks | 11 | 1604 | 1453 | 12/12 |
+| Grow from one mask to four | 1 | 2862 | 2507 | 12/12 |
+
+All eight masks in the first workload fit. The singleton used to trigger
+a reset after each return to a full cache. Waiting for two consecutive
+light frames reduced provider calls from 46 to seven after seeding the
+singleton. Recording alone fell from 3060 to 395 us per frame. The trade-off
+is retaining an oversized texture for one extra light frame.
+
+The trim-only build `9c5a7d9` also made seven requests, but the other
+three workloads ran slower in comparisons `2773a7fe` and `e4599b59`.
+This included time spent recording before trim. The combined change
+removed that slowdown. In the separate 64-mask pressure workload with
+constant-fill masks, the median first record fell from 6.80 to 6.05 ms.
+
 ## Raster texture copies and spare slots, 2026-12-22
 
 `brokkr bench --rounds 12 --commit 2a093f9 --commit 279f340 raster-pressure`
