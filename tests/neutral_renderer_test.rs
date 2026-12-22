@@ -671,10 +671,9 @@ fn raster_packing_keeps_better_partial_atlas_without_replacement() {
                 .map(|(lane, seed)| packing_area(seed, lane)),
             |_| 0.5,
         );
-        assert_eq!(
-            host.image_requests,
-            [0],
-            "only the missing image needs a retry"
+        assert!(
+            host.image_requests.is_empty(),
+            "metrics suffice to retry placement"
         );
         assert!(render_frame(&mut gpu) == pixels);
 
@@ -686,6 +685,19 @@ fn raster_packing_keeps_better_partial_atlas_without_replacement() {
         gpu.finish();
         std::mem::swap(&mut gpu.renderer, &mut observer);
     }
+
+    // When the stream changes the omitted image can win. A failed
+    // production must leave it retryable on the next prepare.
+    host.one_shot_image = Some(0);
+    host.image_requests.push(0);
+    record_packing(&mut gpu, &mut host, &seeds[..1]);
+    assert_packing_pixels(&render_frame(&mut gpu), &[0]);
+    gpu.atlas.begin_frame();
+    assert!(gpu.renderer.replay(&mut gpu.atlas, &gpu.viewport).is_err());
+    host.one_shot_image = None;
+    gpu.record(&mut host, [packing_area(&seeds[0], 0)], |_| 0.5);
+    assert_eq!(host.image_requests, [0, 0, 0]);
+    assert_packing_pixels(&render_frame(&mut gpu), &[packing_alpha(0)]);
 }
 
 #[test]

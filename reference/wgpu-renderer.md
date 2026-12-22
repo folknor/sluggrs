@@ -227,7 +227,14 @@ the renderer can upload directly to unused append slots. Replacement may
 require another provider call for spilled or previously resident images.
 The renderer validates their dimensions, bearings, format and row layout
 before uploading them. The budgets exclude temporary conversion buffers,
-GPU resources and queued writes.
+GPU resources and queued writes. A tightly packed color image uploads
+directly from its provider buffer. Mask expansion uses a table of all 256
+premultiplied white texels with sRGB-encoded RGB and linear alpha.
+
+A renderer remembers the size, bearings and format of images omitted for
+space. On the next prepare it retries placement from those metrics. If
+there is still no append slot, it requests pixels only when a replacement
+layout selects the key. Provider failures remain retryable.
 
 Each renderer remembers the size and bearings of its clipped images, and
 which images are empty or exceed the device texture limit. A glyph that

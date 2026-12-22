@@ -87,6 +87,13 @@ fn next_occurrences<K: Eq + Hash>(glyphs: &[NonVectorGlyph<K>]) -> Vec<usize> {
 enum ImageState {
     /// Empty, or too large for any texture on this device.
     Never,
+    /// Resolved but omitted for lack of space. Plan with metrics alone
+    /// until the key has a slot, then ask the host for its pixels.
+    Unplaced {
+        size: [u32; 2],
+        bearing: [i32; 2],
+        color: bool,
+    },
     /// Has ink, but was outside the clip when last placed.
     Clipped { size: [u32; 2], bearing: [i32; 2] },
 }
@@ -243,6 +250,14 @@ struct Image<'a, K> {
 }
 
 impl<K> Image<'_, K> {
+    fn unplaced(&self, size: [u32; 2]) -> ImageState {
+        ImageState::Unplaced {
+            size,
+            bearing: self.bearing,
+            color: self.color,
+        }
+    }
+
     fn cached(&self, size: [u32; 2], (x, y): Slot) -> CachedGlyph {
         CachedGlyph {
             atlas_x: x,
@@ -610,7 +625,13 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
                 }
                 continue;
             }
-            let (size, info) = if let Some(cached) = self.glyph_cache.get(key) {
+            let resident = self.glyph_cache.get(key);
+            let previous = if resident.is_none() {
+                memory.recall(key)
+            } else {
+                None
+            };
+            let (size, info) = if let Some(cached) = resident {
                 let size = [cached.atlas_w.into(), cached.atlas_h.into()];
                 let bearing = [cached.placement_left, cached.placement_top];
                 if nv.visible_placement(size, bearing, scroll).is_none() {
@@ -627,12 +648,34 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
                         pixels: None,
                     },
                 )
+            } else if let Some(ImageState::Unplaced {
+                size,
+                bearing,
+                color,
+            }) = previous
+                && append.clone().allocate(size[0], size[1]).is_none()
+            {
+                if nv.visible_placement(size, bearing, scroll).is_none() {
+                    continue;
+                }
+                trigger.get_or_insert(images.len());
+                (
+                    size,
+                    Image {
+                        key,
+                        bearing,
+                        color,
+                        append: None,
+                        pixels: None,
+                    },
+                )
             } else {
-                match memory.recall(key) {
+                match previous {
                     Some(ImageState::Never) => continue,
-                    Some(ImageState::Clipped { size, bearing })
-                        if nv.visible_placement(size, bearing, scroll).is_none() =>
-                    {
+                    Some(
+                        ImageState::Clipped { size, bearing }
+                        | ImageState::Unplaced { size, bearing, .. },
+                    ) if nv.visible_placement(size, bearing, scroll).is_none() => {
                         continue;
                     }
                     _ => {}
@@ -735,7 +778,7 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
             requests.push(Request {
                 size,
                 uses: 1,
-                resident: self.glyph_cache.contains_key(key),
+                resident: resident.is_some(),
             });
             images.push(info);
         }
@@ -761,6 +804,13 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
                     },
                 )
             {
+                if placed < requests.len() {
+                    for (request, image) in requests.iter().zip(&images) {
+                        if !self.glyph_cache.contains_key(image.key) {
+                            memory.learn(image.key, image.unplaced(request.size));
+                        }
+                    }
+                }
                 return unavailable || placed < requests.len();
             }
         }
@@ -775,6 +825,8 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
                 }
                 self.glyph_cache
                     .insert(image.key.clone(), image.cached(request.size, pos));
+            } else {
+                memory.learn(image.key, image.unplaced(request.size));
             }
         }
         unavailable || trigger.is_some()
@@ -954,28 +1006,66 @@ fn has_valid_layout(image: &RasterImage) -> bool {
     needed.is_some_and(|needed| needed <= image.pixels.len())
 }
 
+/// The texture decodes RGB from sRGB while alpha stays linear. Every mask
+/// has the same 256 possible premultiplied white texels.
+static MASK_PIXELS: std::sync::LazyLock<[[u8; 4]; 256]> = std::sync::LazyLock::new(|| {
+    std::array::from_fn(|index| {
+        let alpha = index as u8;
+        let srgb = linear_to_srgb(alpha);
+        [srgb, srgb, srgb, alpha]
+    })
+});
+
 /// Expand an image that passed `has_valid_layout`.
-fn to_rgba(image: &RasterImage) -> Vec<u8> {
+fn to_rgba(image: &RasterImage) -> std::borrow::Cow<'_, [u8]> {
     let row_bytes = row_bytes(image).expect("validated layout");
-    let mut data = Vec::new();
-    for row in 0..image.size[1] as usize {
-        let start = row * image.stride;
-        let pixels = &image.pixels[start..start + row_bytes];
-        if image.color {
-            data.extend_from_slice(pixels);
-        } else {
+    let height = image.size[1] as usize;
+    if image.color && image.stride == row_bytes {
+        return std::borrow::Cow::Borrowed(&image.pixels[..row_bytes * height]);
+    }
+    let mut data = Vec::with_capacity(image.size[0] as usize * height * 4);
+    let table = (!image.color).then(|| &*MASK_PIXELS);
+    for pixels in image.pixels.chunks(image.stride).take(height) {
+        let pixels = &pixels[..row_bytes];
+        if let Some(table) = table {
             for &alpha in pixels {
-                let srgb = linear_to_srgb(alpha);
-                data.extend_from_slice(&[srgb, srgb, srgb, alpha]);
+                data.extend_from_slice(&table[usize::from(alpha)]);
             }
+        } else {
+            data.extend_from_slice(pixels);
         }
     }
-    data
+    std::borrow::Cow::Owned(data)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{ImageMemory, ImageState, RowPacker, raster_visible, split_scroll};
+
+    #[test]
+    fn uploads_preserve_all_mask_values_and_skip_row_padding() {
+        let mut mask = super::RasterImage {
+            size: [128, 2],
+            stride: 130,
+            bearing: [0, 0],
+            color: false,
+            pixels: (0..128).chain([42, 42]).chain(128..=255).collect(),
+        };
+        let expected: Vec<u8> = (0..=255)
+            .flat_map(|a| {
+                let v = super::linear_to_srgb(a);
+                [v, v, v, a]
+            })
+            .collect();
+        assert_eq!(super::to_rgba(&mask).as_ref(), expected);
+        mask.color = true;
+        mask.size = [32, 2];
+        let color: Vec<u8> = (0..=255).collect();
+        assert_eq!(super::to_rgba(&mask).as_ref(), color);
+        mask.pixels = color;
+        mask.stride = 128;
+        assert_eq!(super::to_rgba(&mask).as_ptr(), mask.pixels.as_ptr());
+    }
 
     #[test]
     fn failed_reloads_avoid_texture_allocation_until_the_staging_budget_spills() {
