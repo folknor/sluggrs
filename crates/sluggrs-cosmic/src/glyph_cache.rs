@@ -69,11 +69,13 @@ impl GlyphMap {
         Some(*entry)
     }
 
-    /// Insert a new entry and mark it used. Single hash.
+    /// Insert or replace an entry and mark its key used once this frame.
     pub fn insert_and_mark_used(&mut self, key: GlyphKey, mut entry: GlyphEntry) -> GlyphEntry {
         entry.last_used_epoch = self.current_epoch;
-        self.map.insert(key, entry);
-        self.frame_used += 1;
+        let previous = self.map.insert(key, entry);
+        if previous.is_none_or(|old| old.last_used_epoch != self.current_epoch) {
+            self.frame_used += 1;
+        }
         entry
     }
 

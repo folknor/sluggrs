@@ -195,6 +195,11 @@ fn glyph_map_len() {
     // Re-insert same key should overwrite, not increase length
     map.insert_and_mark_used(make_key(0, 1, 400, 0), make_dummy_entry(99));
     assert_eq!(map.len(), 2);
+    assert_eq!(map.in_use_count(), 2);
+
+    map.next_frame();
+    map.insert_and_mark_used(make_key(0, 1, 400, 0), make_dummy_entry(100));
+    assert_eq!(map.in_use_count(), 1);
 }
 
 #[test]
