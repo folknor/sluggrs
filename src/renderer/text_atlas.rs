@@ -7,7 +7,7 @@ use wgpu::{
 
 use crate::renderer::gpu_cache::Cache;
 use crate::renderer::input::{Face, RasterStamp, TextHost};
-use crate::renderer::raster_text::{NonVectorGlyph, RasterState, RasterVertex};
+use crate::renderer::raster_text::{NonVectorGlyph, RasterRun, RasterState, RasterVertex};
 use crate::renderer::text_renderer::{BorderCapacity as BorderRequirement, TextRenderer};
 use crate::renderer::types::ColorMode;
 use crate::renderer::viewport::Viewport;
@@ -429,12 +429,13 @@ impl<K: Clone + Eq + std::hash::Hash> TextAtlas<K> {
         host: &mut impl TextHost<ImageKey = K>,
         glyphs: &[NonVectorGlyph<K>],
         scroll: [f32; 2],
+        runs: &mut Vec<RasterRun>,
     ) -> (Vec<RasterVertex>, Vec<K>, bool) {
         if glyphs.is_empty() {
             return (Vec::new(), Vec::new(), false);
         }
         match &mut self.raster {
-            Some(raster) => raster.rasterize_glyphs(queue, host, glyphs, scroll),
+            Some(raster) => raster.rasterize_glyphs(queue, host, glyphs, scroll, runs),
             None => (Vec::new(), Vec::new(), false),
         }
     }
@@ -463,7 +464,7 @@ impl<K: Clone + Eq + std::hash::Hash> TextAtlas<K> {
         binding: &BindGroup,
         pass: &mut RenderPass<'_>,
         vertex_buffer: &Buffer,
-        count: u32,
+        range: std::ops::Range<u32>,
     ) {
         if let Some(raster) = &self.raster {
             raster.render_pass(
@@ -471,7 +472,7 @@ impl<K: Clone + Eq + std::hash::Hash> TextAtlas<K> {
                 binding,
                 pass,
                 vertex_buffer,
-                count,
+                range,
             );
         }
     }

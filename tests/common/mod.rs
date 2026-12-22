@@ -170,11 +170,32 @@ pub fn render_coverage(
         }],
     });
 
+    let encoder = device.create_command_encoder(&Default::default());
+    let pixels = render_bgra(device, queue, encoder, 1, 1, |pass| {
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &params_bg, &[]);
+        pass.set_bind_group(1, &glyph_bg, &[]);
+        pass.set_vertex_buffer(0, instance_buffer.slice(..));
+        pass.draw(0..4, 0..1);
+    });
+    f32::from(pixels[0][3]) / 255.0
+}
+
+/// Draw offscreen and return tightly packed BGRA pixels in row order.
+pub fn render_bgra(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    mut encoder: wgpu::CommandEncoder,
+    width: u32,
+    height: u32,
+    draw: impl FnOnce(&mut wgpu::RenderPass<'_>),
+) -> Vec<[u8; 4]> {
+    let stride = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
     let target = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("GPU regression target"),
         size: wgpu::Extent3d {
-            width: 1,
-            height: 1,
+            width,
+            height,
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
@@ -187,12 +208,9 @@ pub fn render_coverage(
     let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
     let readback = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("GPU regression readback"),
-        size: 256,
+        size: u64::from(stride) * u64::from(height),
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
-    });
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("GPU regression encoder"),
     });
     {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -208,11 +226,7 @@ pub fn render_coverage(
             })],
             ..Default::default()
         });
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &params_bg, &[]);
-        pass.set_bind_group(1, &glyph_bg, &[]);
-        pass.set_vertex_buffer(0, instance_buffer.slice(..));
-        pass.draw(0..4, 0..1);
+        draw(&mut pass);
     }
     encoder.copy_texture_to_buffer(
         target.as_image_copy(),
@@ -220,13 +234,13 @@ pub fn render_coverage(
             buffer: &readback,
             layout: wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(256),
-                rows_per_image: Some(1),
+                bytes_per_row: Some(stride),
+                rows_per_image: Some(height),
             },
         },
         wgpu::Extent3d {
-            width: 1,
-            height: 1,
+            width,
+            height,
             depth_or_array_layers: 1,
         },
     );
@@ -237,10 +251,12 @@ pub fn render_coverage(
         .map_async(wgpu::MapMode::Read, move |result| {
             tx.send(result).expect("readback receiver dropped");
         });
-    let _ = device.poll(wgpu::PollType::Wait {
-        submission_index: None,
-        timeout: None,
-    });
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        })
+        .expect("GPU readback");
     rx.recv()
         .expect("readback sender dropped")
         .expect("readback map failed");
@@ -248,8 +264,8 @@ pub fn render_coverage(
         .slice(..)
         .get_mapped_range()
         .expect("readback buffer is mapped");
-    let coverage = f32::from(mapped[3]) / 255.0;
-    drop(mapped);
-    readback.unmap();
-    coverage
+    mapped
+        .chunks_exact(stride as usize)
+        .flat_map(|row| row[..width as usize * 4].as_chunks::<4>().0.iter().copied())
+        .collect()
 }

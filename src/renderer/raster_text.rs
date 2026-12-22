@@ -34,10 +34,21 @@ pub(crate) struct RasterVertex {
 
 /// Data collected during the vector glyph loop for non-vector glyphs.
 pub(crate) struct NonVectorGlyph<K> {
+    pub area: usize,
+    pub before: u32,
     pub placement: RasterPlacement<K>,
     pub color: [f32; 4],
     pub depth: f32,
     pub clip_bounds: [i32; 4],
+}
+
+/// Consecutive visible bitmaps inserted before a vector instance (or at
+/// the end of an area). Adjacent areas can share the same vector offset
+/// but must stay on opposite sides of the later area's underlays.
+pub(crate) struct RasterRun {
+    pub area: usize,
+    pub before: u32,
+    pub range: std::ops::Range<u32>,
 }
 
 /// Cached atlas location and placement for a rasterized glyph.
@@ -250,12 +261,14 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
         host: &mut impl TextHost<ImageKey = K>,
         glyphs: &[NonVectorGlyph<K>],
         scroll: [f32; 2],
+        runs: &mut Vec<RasterRun>,
     ) -> (Vec<RasterVertex>, Vec<K>, bool) {
         let mut instances = Vec::new();
         let mut keys = Vec::new();
         let mut unavailable = false;
 
         'restart: loop {
+            runs.clear();
             instances.clear();
             keys.clear();
             let mut grew = false;
@@ -356,6 +369,21 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
                 };
 
                 let atlas_f = self.atlas_size as f32;
+                // Only emitted vertices consume indices. A restart rebuilds
+                // these ranges alongside the vertices, without revisiting layout.
+                let index = instances.len() as u32;
+                if let Some(last) = runs.last_mut()
+                    && last.area == nv.area
+                    && last.before == nv.before
+                {
+                    last.range.end += 1;
+                } else {
+                    runs.push(RasterRun {
+                        area: nv.area,
+                        before: nv.before,
+                        range: index..index + 1,
+                    });
+                }
                 keys.push(key.clone());
                 instances.push(RasterVertex {
                     screen_pos: [x, y],
@@ -392,16 +420,13 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
         binding: &BindGroup,
         pass: &mut RenderPass<'_>,
         vertex_buffer: &Buffer,
-        count: u32,
+        range: std::ops::Range<u32>,
     ) {
-        if count == 0 {
-            return;
-        }
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, viewport_bind_group, &[]);
         pass.set_bind_group(1, binding, &[]);
         pass.set_vertex_buffer(0, vertex_buffer.slice(..));
-        pass.draw(0..4, 0..count);
+        pass.draw(0..4, range);
     }
 
     pub fn generation(&self) -> u64 {

@@ -1,11 +1,14 @@
 //! GPU acceptance using only neutral layout descriptors and host providers.
 
+mod common;
+
 use std::sync::Arc;
 
 use sluggrs::outline;
 use sluggrs::renderer::{
     Cache, Color, Face, Glyph, RasterImage, RasterPlacement, RasterResult, RasterStamp, Resolution,
-    Run, SourceIdentity, TextArea, TextAtlas, TextBounds, TextHost, TextRenderer, Viewport,
+    Run, SourceIdentity, TextArea, TextAtlas, TextBounds, TextDecoration, TextHost, TextRenderer,
+    Viewport,
 };
 
 const FONT: &[u8] = include_bytes!("../examples/fonts/InterVariable.ttf");
@@ -23,6 +26,7 @@ struct Seed {
 #[derive(Default)]
 struct Host {
     ready: bool,
+    empty_image: Option<usize>,
     walks: usize,
     image_requests: Vec<usize>,
     origins: Vec<[i32; 2]>,
@@ -49,7 +53,7 @@ impl TextHost for Host {
                     synthetic_italic: false,
                     position: [seed.metadata as f32 * 30.0, 2.0],
                     size: 24.0,
-                    color: None,
+                    color: (seed.id > u32::from(u16::MAX)).then(|| Color::rgb(255, 0, 0)),
                     metadata: seed.metadata,
                     coverage: None,
                     raster_token: seed.metadata,
@@ -86,6 +90,9 @@ impl TextHost for Host {
 
     fn raster_image(&mut self, key: &usize) -> RasterResult {
         self.image_requests.push(*key);
+        if self.empty_image == Some(*key) {
+            return RasterResult::Empty;
+        }
         RasterResult::Image(RasterImage {
             size: [700, 700],
             bearing: [-3, 20],
@@ -319,4 +326,117 @@ fn raster_growth_does_not_remap_depth_and_stamp_invalidates_replay() {
     gpu.record(&mut host, [area(&source, Some(ID), 45.0)], |_| 0.5);
     assert_eq!(&host.origins[2..], &[[45, 30]; 2]);
     gpu.finish();
+}
+
+// The opaque red fallback covers the H. Only white vector paint contributes green.
+fn visible_white(gpu: &mut Fixture) -> usize {
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    gpu.atlas
+        .finish_frame(&gpu.device, &gpu.queue, &mut encoder, [&mut gpu.renderer]);
+    let Resolution { width, height } = gpu.viewport.resolution();
+    let pixels = common::render_bgra(&gpu.device, &gpu.queue, encoder, width, height, |pass| {
+        gpu.renderer
+            .render(&gpu.atlas, &gpu.viewport, pass)
+            .expect("render");
+    });
+    gpu.atlas.trim();
+    assert!(pixels.iter().any(|p| p[2] == 255));
+    pixels.iter().filter(|p| p[1] > 128).count()
+}
+
+#[test]
+#[ignore = "Requires GPU or software renderer (wgpu adapter)"]
+fn mixed_paint_order() {
+    let mut gpu = Fixture::new();
+    gpu.viewport.update(
+        &gpu.queue,
+        Resolution {
+            width: 64,
+            height: 48,
+        },
+    );
+    let mut host = Host {
+        ready: true,
+        ..Default::default()
+    };
+    gpu.atlas.set_raster_stamp(Some(RasterStamp {
+        namespace: 1,
+        generation: 0,
+    }));
+    let v = seed('H', 0);
+    let r = Seed {
+        id: u32::from(u16::MAX) + 1,
+        metadata: 1,
+    };
+    let white = Color::rgb(255, 255, 255);
+    let outline = [TextDecoration::outline(white, 1.0)];
+    let ring = [TextDecoration::ring(white, 1.0)];
+    let blur = [TextDecoration::blurred_shadow(white, 12.0, 5.0, 1.0)];
+    let mut plain = 0;
+    for decorations in [&[][..], &outline, &ring, &blur] {
+        let mut draw = |sources: &[&[Seed]]| {
+            gpu.atlas.begin_frame();
+            gpu.record(
+                &mut host,
+                sources.iter().map(|s| TextArea {
+                    decorations,
+                    ..area(s, None, 10.0)
+                }),
+                |_| 0.5,
+            );
+            let fresh = visible_white(&mut gpu);
+            gpu.atlas.begin_frame();
+            gpu.renderer
+                .replay(&mut gpu.atlas, &gpu.viewport)
+                .expect("replay");
+            assert_eq!(visible_white(&mut gpu), fresh, "replay {decorations:?}");
+            fresh
+        };
+        let control = draw(&[&[v]]);
+        if decorations.is_empty() {
+            assert!(control > 0);
+            plain = control;
+        } else {
+            assert!(control > plain, "missing decoration {decorations:?}");
+        }
+        assert_eq!(draw(&[&[v], &[r]]), 0, "last area covers H");
+        assert_eq!(
+            draw(&[&[r], &[v]]),
+            control,
+            "last area paints H and its underlays"
+        );
+        assert_eq!(draw(&[&[v, r]]), 0, "last glyph covers H");
+        // Underlays precede both fills. Ring owns the fill.
+        let foreground = if decorations == ring { control } else { plain };
+        assert_eq!(draw(&[&[r, v]]), foreground, "last glyph paints H");
+        assert_eq!(draw(&[&[r, v, r, v]]), foreground, "alternating fills");
+    }
+
+    // The second distinct 700px mask forces an atlas restart. Only that
+    // mask should erase the right H, even with an empty image between runs.
+    host.empty_image = Some(3);
+    host.image_requests.clear();
+    let right = seed('H', 1);
+    let second = Seed { metadata: 2, ..r };
+    let empty = Seed { metadata: 3, ..r };
+    gpu.atlas.begin_frame();
+    gpu.record(
+        &mut host,
+        [
+            area(&[r, v, empty, right], None, 10.0),
+            area(&[second], None, 40.0),
+        ],
+        |_| 0.5,
+    );
+    assert_eq!(
+        host.image_requests,
+        [3, 2, 1, 3],
+        "growth must restart packing"
+    );
+    assert_eq!(visible_white(&mut gpu), plain);
+    gpu.atlas.begin_frame();
+    gpu.renderer
+        .replay(&mut gpu.atlas, &gpu.viewport)
+        .expect("replay after growth");
+    assert_eq!(visible_white(&mut gpu), plain);
 }

@@ -26,15 +26,6 @@ Cleanup opportunities in `wgpu/src/text.rs` - cryoglyph heritage and dual-pipeli
 
 Shipped. The open holes and recorded trade-offs:
 
-- [ ] **Global raster tail** - `render()` collected every area's
-  raster-fallback glyphs and drew them AFTER all vector draws, so area A's
-  bitmap glyph lands over area B's fill. Decorations widen the
-  consequences (area B's shadow cannot sit beneath area B's raster glyph
-  while respecting A/B order) but did not create the bug. Fixing it means
-  per-area raster ranges inside the same ordered draw graph. Re-verify
-  against the renderer after the core split and frame sequencing before
-  working it. If decorations stay monochrome-vector-only, say so in the
-  API docs; that still does not repair cross-area raster ordering.
 - [ ] **Blur across depths** - a filtered shadow over an area whose glyphs
   sit at DIFFERENT depths is split into one mask per depth, so each is
   occluded at its own depth. Where two partitions' shadows overlap on

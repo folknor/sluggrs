@@ -28,9 +28,8 @@ pub struct TextBounds {
 /// convolution of the whole glyph mask rather than a function of the nearest
 /// boundary distance.
 ///
-/// Color glyphs, and raster fallback glyphs are deliberately
-/// excluded. Raster fallback is rendered in the renderer's final raster tail,
-/// after all per-area vector decoration and fill draws.
+/// Color and raster fallback glyphs receive no decorations. Their fills
+/// keep their positions in the area's glyph order.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TextDecoration {
     pub color: crate::renderer::input::Color,
@@ -364,9 +363,9 @@ impl Default for TextBounds {
 /// A text area containing text to be rendered along with its overflow behavior.
 ///
 /// `decorations` affect monochrome vector glyphs only. COLRv0, COLRv1, and
-/// raster fallback glyphs remain undecorated. Raster fallback glyphs retain
-/// the global raster-tail ordering and are drawn after the per-area vector
-/// draws.
+/// raster fallback glyphs remain undecorated. Areas draw in submission
+/// order. Each area paints its underlays first, then vector and raster
+/// fills in run and glyph order. A Ring draws with the fill it owns.
 ///
 /// Decoration ORDER IS BACK-TO-FRONT, matching CSS `text-shadow`: the first
 /// entry paints on top of later ones, and all of them paint under the fill.

@@ -1,6 +1,6 @@
 use crate::GlyphInstance;
 use crate::renderer::input::{Color, RasterStamp, Run, TextHost};
-use crate::renderer::raster_text::{NonVectorGlyph, RasterVertex};
+use crate::renderer::raster_text::{NonVectorGlyph, RasterRun, RasterVertex};
 use crate::renderer::text_atlas::TextAtlas;
 use crate::renderer::types::{
     DecorationExtents, DecorationMode, PhysicalDecoration, PrepareError, RenderError, TextArea,
@@ -67,9 +67,10 @@ impl BorderUniform {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DrawStream {
     Normal,
+    Raster,
     Border,
     /// A pre-blurred shadow composited from its own texture. Carries an index
     /// into `blur_jobs` rather than an instance range.
@@ -92,6 +93,27 @@ struct OrderedDraw {
     range: std::ops::Range<u32>,
     mode: DrawMode,
     uniform_offset: u32,
+}
+
+/// Ordinary fills can share a draw across area boundaries when nothing
+/// paints between them. Ring fills have area-specific paint uniforms.
+fn push_fill(draws: &mut Vec<OrderedDraw>, stream: DrawStream, range: std::ops::Range<u32>) {
+    if range.is_empty() {
+        return;
+    }
+    if let Some(last) = draws.last_mut()
+        && last.stream == stream
+        && last.range.end == range.start
+    {
+        last.range.end = range.end;
+    } else {
+        draws.push(OrderedDraw {
+            stream,
+            range,
+            mode: DrawMode::Fill,
+            uniform_offset: 0,
+        });
+    }
 }
 
 /// Render one area's glyph coverage into a mask, blur it, and build the
@@ -323,34 +345,44 @@ fn instance_bounds_at_depth(
     bounds
 }
 
-/// Split an area into draw runs that preserve glyph order.
-///
-/// `decorated[i]` says whether normal instance `i` is covered by the Ring
-/// draw. Emitting all covered instances first and all uncovered ones after
-/// would reorder them, which is observable wherever quads overlap - combining
-/// marks, negative letter spacing, overhanging bounds, or merely overlapping
-/// antialiasing fringes - and can change depth/stencil results. So adjacent
-/// instances of the same kind coalesce into a run and the runs stay in order.
-///
-/// Yields `(decorated, normal_range, border_range)`, where `border_range`
-/// indexes the decoration stream (the covered subset, same glyph order).
-fn decoration_runs(decorated: &[bool]) -> Vec<(bool, std::ops::Range<u32>, std::ops::Range<u32>)> {
-    let mut runs = Vec::new();
-    let mut index = 0usize;
-    let mut covered_seen = 0u32;
-    while index < decorated.len() {
-        let kind = decorated[index];
-        let start = index;
-        let border_start = covered_seen;
-        while index < decorated.len() && decorated[index] == kind {
-            if kind {
-                covered_seen += 1;
+/// Merge visible bitmap runs with the area's vector fills after its underlays.
+/// Ring owns the fill for covered glyphs, which advance both the normal index
+/// and the packed border index. Uncovered glyphs only advance the former.
+fn push_area_fills(
+    draws: &mut Vec<OrderedDraw>,
+    vectors: std::ops::Range<u32>,
+    mut border: u32,
+    ring: Option<(u32, &[bool])>,
+    rasters: &[RasterRun],
+) {
+    let mut normal = vectors.start;
+    for run in rasters.iter().map(Some).chain(std::iter::once(None)) {
+        let end = run.map_or(vectors.end, |r| r.before);
+        if let Some((uniform_offset, covered)) = ring {
+            let span = (normal - vectors.start) as usize..(end - vectors.start) as usize;
+            for group in covered[span].chunk_by(|a, b| a == b) {
+                let len = group.len() as u32;
+                if group[0] {
+                    draws.push(OrderedDraw {
+                        stream: DrawStream::Border,
+                        range: border..border + len,
+                        mode: DrawMode::RingFill,
+                        uniform_offset,
+                    });
+                    border += len;
+                } else {
+                    push_fill(draws, DrawStream::Normal, normal..normal + len);
+                }
+                normal += len;
             }
-            index += 1;
+        } else {
+            push_fill(draws, DrawStream::Normal, normal..end);
+            normal = end;
         }
-        runs.push((kind, start as u32..index as u32, border_start..covered_seen));
+        if let Some(run) = run {
+            push_fill(draws, DrawStream::Raster, run.range.clone());
+        }
     }
-    runs
 }
 
 /// Antialiasing allowance the border shader adds to every dilation, in
@@ -467,7 +499,7 @@ pub struct TextRenderer<T = (), K = ()> {
     raster_instances: Vec<RasterVertex>,
     raster_vertex_buffer: Buffer,
     raster_vertex_buffer_size: u64,
-    raster_glyphs_to_render: u32,
+    raster_runs: Vec<RasterRun>,
 }
 
 impl<T, K: Clone + Eq + Hash> TextRenderer<T, K> {
@@ -537,7 +569,7 @@ impl<T, K: Clone + Eq + Hash> TextRenderer<T, K> {
             raster_instances: Vec::new(),
             raster_vertex_buffer,
             raster_vertex_buffer_size,
-            raster_glyphs_to_render: 0,
+            raster_runs: Vec::new(),
         }
     }
 
@@ -618,7 +650,7 @@ impl<T, K: Clone + Eq + Hash> TextRenderer<T, K> {
         self.retryable_failure = false;
         self.pending_emission = false;
         self.draws.clear();
-        self.raster_glyphs_to_render = 0;
+        self.raster_runs.clear();
 
         let resolution = viewport.resolution();
         let scroll = viewport.scroll_offset();
@@ -739,6 +771,8 @@ impl<T, K: Clone + Eq + Hash> TextRenderer<T, K> {
                                 )
                             {
                                 raster.push(NonVectorGlyph {
+                                    area: self.prepared_areas.len(),
+                                    before: self.instances.len() as u32,
                                     placement,
                                     color,
                                     depth,
@@ -803,7 +837,7 @@ impl<T, K: Clone + Eq + Hash> TextRenderer<T, K> {
         });
 
         let (raster_instances, raster_keys, unavailable) =
-            atlas.rasterize_glyphs(queue, host, &raster, scroll);
+            atlas.rasterize_glyphs(queue, host, &raster, scroll, &mut self.raster_runs);
         self.retryable_failure |= unavailable || !self.overflowed.is_empty();
         self.raster_instances = raster_instances;
         self.raster_keys = raster_keys;
@@ -814,7 +848,6 @@ impl<T, K: Clone + Eq + Hash> TextRenderer<T, K> {
         } else {
             atlas.raster_bind_group().cloned()
         };
-        self.raster_glyphs_to_render = self.raster_instances.len() as u32;
         if previous_glyph_count as usize == self.instances.len()
             && instance_stream_unchanged(&self.instances, &previous_instances)
         {
@@ -893,12 +926,18 @@ impl<T, K: Clone + Eq + Hash> TextRenderer<T, K> {
         let previous_border_instances = std::mem::take(&mut self.border_instances);
         self.draws.clear();
         self.pending_blurs.clear();
+        // An empty draw list selects the single vector draw in render().
+        if self.raster_runs.is_empty()
+            && self
+                .prepared_areas
+                .iter()
+                .all(|area| area.decorations.is_empty())
+        {
+            return;
+        }
         let mut border_uniforms = Vec::new();
-        let bordered_frame = self
-            .prepared_areas
-            .iter()
-            .any(|area| !area.decorations.is_empty());
-        for area in &self.prepared_areas {
+        let mut rasters = self.raster_runs.as_slice();
+        for (area_index, area) in self.prepared_areas.iter().enumerate() {
             let decorations = &area.decorations;
             let ring = decorations
                 .first()
@@ -1007,52 +1046,23 @@ impl<T, K: Clone + Eq + Hash> TextRenderer<T, K> {
                 }
             }
 
-            match ring {
-                // No ring: the fill draws as one range, exactly as before.
-                None => {
-                    if bordered_frame && normal_end > normal_start {
-                        self.draws.push(OrderedDraw {
-                            stream: DrawStream::Normal,
-                            range: normal_start..normal_end,
-                            mode: DrawMode::Fill,
-                            uniform_offset: 0,
-                        });
-                    }
-                }
-                // A ring owns the fill of every glyph it covers, so those
-                // instances must not also run the normal pipeline - a
-                // zero-alpha fill would still write depth and stencil. The
-                // uncovered instances (color glyphs) still draw
-                // normally, and the runs interleave to preserve glyph order.
-                Some(ring) => {
-                    let uniform_offset = border_uniforms.len() as u32;
-                    border_uniforms.push(BorderUniform::of(atlas.paint(ring.color), &ring));
-                    for (covered, normal_range, ring_range) in decoration_runs(&decorated_for_runs)
-                    {
-                        if covered {
-                            self.draws.push(OrderedDraw {
-                                stream: DrawStream::Border,
-                                range: border_start + ring_range.start
-                                    ..border_start + ring_range.end,
-                                // This run supplies the fill, so it uses the
-                                // fill-owning pipeline and keeps the caller's
-                                // depth and stencil behaviour.
-                                mode: DrawMode::RingFill,
-                                uniform_offset,
-                            });
-                        } else {
-                            self.draws.push(OrderedDraw {
-                                stream: DrawStream::Normal,
-                                range: normal_start + normal_range.start
-                                    ..normal_start + normal_range.end,
-                                mode: DrawMode::Fill,
-                                uniform_offset: 0,
-                            });
-                        }
-                    }
-                }
-            }
+            let ring_fill = ring.map(|ring| {
+                let offset = border_uniforms.len() as u32;
+                border_uniforms.push(BorderUniform::of(atlas.paint(ring.color), &ring));
+                (offset, decorated_for_runs.as_slice())
+            });
+            let count = rasters.iter().take_while(|r| r.area == area_index).count();
+            let (area_rasters, remaining) = rasters.split_at(count);
+            rasters = remaining;
+            push_area_fills(
+                &mut self.draws,
+                normal_start..normal_end,
+                border_start,
+                ring_fill,
+                area_rasters,
+            );
         }
+        debug_assert!(rasters.is_empty());
 
         self.upload_border_resources(
             device,
@@ -1250,7 +1260,6 @@ impl<T, K: Clone + Eq + Hash> TextRenderer<T, K> {
 
     fn upload_raster_vertices(&mut self, device: &Device, queue: &Queue) {
         if self.raster_instances.is_empty() {
-            self.raster_glyphs_to_render = 0;
             return;
         }
 
@@ -1306,13 +1315,13 @@ impl<T, K: Clone + Eq + Hash> TextRenderer<T, K> {
             return Err(RenderError::RemovedFromAtlas);
         }
 
-        if self.border_instances.is_empty() && self.glyphs_to_render > 0 {
+        if self.draws.is_empty() && self.glyphs_to_render > 0 {
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, viewport.bind_group_for(atlas.color_mode()), &[]);
             pass.set_bind_group(1, atlas.bind_group(), &[]);
             pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
             pass.draw(0..4, 0..self.glyphs_to_render);
-        } else if !self.border_instances.is_empty() && !self.draws.is_empty() {
+        } else if !self.draws.is_empty() {
             pass.set_bind_group(0, viewport.bind_group_for(atlas.color_mode()), &[]);
             pass.set_bind_group(1, atlas.bind_group(), &[]);
             for draw in &self.draws {
@@ -1346,6 +1355,19 @@ impl<T, K: Clone + Eq + Hash> TextRenderer<T, K> {
                         pass.set_pipeline(&self.pipeline);
                         pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
                     }
+                    (DrawStream::Raster, DrawMode::Fill) => {
+                        atlas.render_raster_pass(
+                            viewport,
+                            self.raster_bind_group
+                                .as_ref()
+                                .expect("prepared raster binding"),
+                            pass,
+                            &self.raster_vertex_buffer,
+                            draw.range.clone(),
+                        );
+                        pass.set_bind_group(1, atlas.bind_group(), &[]);
+                        continue;
+                    }
                     // A blurred shadow is already rendered into its own
                     // texture; compositing is one quad, not an instance run.
                     (DrawStream::Shadow, _) => {
@@ -1368,19 +1390,6 @@ impl<T, K: Clone + Eq + Hash> TextRenderer<T, K> {
                 }
                 pass.draw(0..4, draw.range.clone());
             }
-        }
-
-        // Raster fallback (emoji, bitmap fonts)
-        if self.raster_glyphs_to_render > 0
-            && let Some(binding) = &self.raster_bind_group
-        {
-            atlas.render_raster_pass(
-                viewport,
-                binding,
-                pass,
-                &self.raster_vertex_buffer,
-                self.raster_glyphs_to_render,
-            );
         }
 
         Ok(())
@@ -1564,24 +1573,29 @@ mod tests {
     }
 
     #[test]
-    fn decoration_runs_preserve_glyph_order() {
-        let runs = decoration_runs(&[true, true, false, true, false, false]);
-        let shape: Vec<(bool, u32, u32, u32, u32)> = runs
+    fn mixed_runs_preserve_glyph_order_and_packed_ring_offsets() {
+        use DrawStream::{Border, Normal, Raster};
+        let mut draws = Vec::new();
+        let covered = [true, true, false, true, false, false];
+        let bitmap = RasterRun {
+            area: 0,
+            before: 6,
+            range: 2..4,
+        };
+        push_area_fills(&mut draws, 5..11, 3, Some((7, &covered)), &[bitmap]);
+        let shape: Vec<_> = draws
             .iter()
-            .map(|(covered, normal, ring)| {
-                (*covered, normal.start, normal.end, ring.start, ring.end)
-            })
+            .map(|d| (d.stream, d.range.clone(), d.uniform_offset))
             .collect();
         assert_eq!(
             shape,
-            vec![
-                // Two covered glyphs: decoration instances 0..2.
-                (true, 0, 2, 0, 2),
-                // One uncovered glyph, drawn between them.
-                (false, 2, 3, 2, 2),
-                // One more covered glyph: decoration instance 2.
-                (true, 3, 4, 2, 3),
-                (false, 4, 6, 3, 3),
+            [
+                (Border, 3..4, 7),
+                (Raster, 2..4, 0),
+                (Border, 4..5, 7),
+                (Normal, 7..8, 0),
+                (Border, 5..6, 7),
+                (Normal, 9..11, 0),
             ]
         );
     }
@@ -1630,13 +1644,16 @@ mod tests {
     }
 
     #[test]
-    fn decoration_runs_handle_uniform_and_empty_input() {
-        assert!(decoration_runs(&[]).is_empty());
-        let all = decoration_runs(&[true, true, true]);
-        assert_eq!(all.len(), 1);
-        assert_eq!(all[0].2, 0..3);
-        let none = decoration_runs(&[false, false]);
-        assert_eq!(none.len(), 1);
-        assert_eq!(none[0].2, 0..0);
+    fn compatible_fills_batch_across_area_boundaries() {
+        let mut draws = Vec::new();
+        push_area_fills(&mut draws, 0..0, 0, Some((0, &[])), &[]);
+        assert!(draws.is_empty());
+        push_area_fills(&mut draws, 0..3, 0, None, &[]);
+        push_area_fills(&mut draws, 3..5, 0, Some((0, &[false, false])), &[]);
+        assert_eq!(draws.len(), 1);
+        assert_eq!(draws[0].range, 0..5);
+        push_area_fills(&mut draws, 5..8, 0, Some((1, &[true; 3])), &[]);
+        assert_eq!(draws.len(), 2);
+        assert_eq!(draws[1].range, 0..3);
     }
 }

@@ -37,6 +37,13 @@ within the submitted frame and compares the revision inside that slot. Area
 submission order controls drawing. Anonymous areas rebuild their descriptors
 on every prepare and still have ordered prepared slots.
 
+Each area draws its underlays before its fills. Fills follow run and glyph
+order across monochrome vectors, COLR and raster fallback. Ring supplies
+the fill for each covered glyph at its position in that order. COLR and
+raster glyphs remain undecorated. The renderer batches adjacent compatible
+fills and preserves the same ordering on replay. Depth and stencil tests
+still apply.
+
 Run top, run height, baseline and glyph positions use finite layout pixels.
 Glyph y is relative to the run baseline and increases downward. Run and
 glyph coverage bounds are source-relative and must conservatively include
