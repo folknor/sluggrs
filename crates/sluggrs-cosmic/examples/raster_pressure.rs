@@ -311,6 +311,9 @@ fn main() {
     // The second renderer forces growth. Both sets can coexist at 2048.
     let shared_fit: Vec<_> = (0..6).flat_map(|_| [(0, 0..1), (1, 1..5)]).collect();
     measure("shared_fit", &shared_fit, 1);
+    // All eight fit. Each one-mask frame falls below the trim threshold.
+    let shared_trim: Vec<_> = (0..6).flat_map(|_| [(0, 0..1), (1, 1..8)]).collect();
+    measure("shared_trim", &shared_trim, 1);
     // Each renderer fits, but their ten distinct masks cannot coexist.
     let shared_full: Vec<_> = (0..6).flat_map(|_| [(0, 0..5), (1, 5..10)]).collect();
     measure("shared_overflow", &shared_full, 1);

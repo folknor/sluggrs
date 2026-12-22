@@ -35,8 +35,9 @@ depth and narrow-border trade-offs and the required mask submission order.
   `1..8`, `0`, `1..8` in successive frames, trimming after each draw.
   Pixels matched, but the provider saw 15 requests instead of eight.
   The one-key frame trips `RasterState::trim` at one of eight cached
-  keys. Add this case to `raster-pressure` and test a grace period that
-  still releases the large texture after sustained low use.
+  keys. The `shared_trim` workload in `raster-pressure` now measures
+  11 switches after seeding key 0. Test a grace period that still
+  releases the large texture after sustained low use.
 - [x] **Reuse spare slots at the size limit** - ten masks competing for
   nine slots went from 55 to 15 requests over 11 measured switches.
   See [raster measurements](../reference/performance.md#raster-texture-copies-and-spare-slots-2026-12-22).
