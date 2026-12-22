@@ -20,14 +20,10 @@ depth and narrow-border trade-offs and the required mask submission order.
   draw completely and replay with one-shot images. The planner preserves
   better partial placements across sizes and keeps the binding on ties.
   See [bitmap placement and replay](../reference/wgpu-renderer.md#bitmap-placement-and-replay).
-- [ ] **Avoid re-decoding resident images during growth** - newly resolved
-  pixels within the staging budget now survive planning. For layouts that
-  preserve existing slots, copying the old texture
-  into the larger one on the GPU would keep every slot valid. Pending
-  `write_texture` calls flush ahead of a submit, so the order works out even
-  with the caller's encoder still open. But submitting inside `record` can
-  run completion callbacks synchronously while iced holds its atlas and
-  font-system locks, so the caller should control that submission.
+- [x] **Avoid re-decoding resident images during growth** - copy retained
+  rectangles on the caller's encoder, including relocated images and
+  spills with a slot. Preserve inactive streams when the expanded layout
+  fits. Chained growth and immediate repacking pass one-shot pixel tests.
 - [Parked] Bitmap edges under a scaled `Resolution` (the demos' zoom) are cut
   at the quad, so a 1/256 px scroll step across a whole pixel can add or
   remove a visible edge pixel. Fixing it means computing filter support in

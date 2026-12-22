@@ -43,10 +43,14 @@ fn main() {
     // cold + warm + mixed prepare and the GPU render loop.
     let measured_start = Instant::now();
 
+    // Preserve atlas copies across prepares. Encoder setup and submission
+    // count toward elapsed_ms but stay outside the prepare timings.
+    let mut encoder = device.create_command_encoder(&Default::default());
+
     // -- Cold path: first prepare with empty cache --
     let cold_start = Instant::now();
     harness
-        .prepare_text(cold_text)
+        .prepare_text(&mut encoder, cold_text)
         .expect("Cold prepare should succeed");
     let cold_us = cold_start.elapsed().as_micros();
 
@@ -57,7 +61,7 @@ fn main() {
     let warm_start = Instant::now();
     for _ in 0..warm_iterations {
         harness
-            .prepare_text(cold_text)
+            .prepare_text(&mut encoder, cold_text)
             .expect("Warm prepare should succeed");
     }
     let warm_avg_us = warm_start.elapsed().as_micros() / warm_iterations as u128;
@@ -68,10 +72,12 @@ fn main() {
     let mixed_start = Instant::now();
     for _ in 0..mixed_iterations {
         harness
-            .prepare_text(mixed_text)
+            .prepare_text(&mut encoder, mixed_text)
             .expect("Mixed prepare should succeed");
     }
     let mixed_avg_us = mixed_start.elapsed().as_micros() / mixed_iterations as u128;
+
+    queue.submit([encoder.finish()]);
 
     // -- GPU render: measure actual fragment shader time --
     // Warmup frames to flush the profiler pipeline
@@ -274,15 +280,15 @@ impl RenderHarness {
         None
     }
 
-    fn prepare_text(&mut self, text: &str) -> Result<(), sluggrs_cosmic::PrepareError> {
+    fn prepare_text(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        text: &str,
+    ) -> Result<(), sluggrs_cosmic::PrepareError> {
         let metrics = Metrics::new(16.0, 20.0);
         let mut buffer = Buffer::new(&mut self.font_system, metrics);
         buffer.set_text(text, &Attrs::new(), Shaping::Advanced, None);
         buffer.shape_until_scroll(&mut self.font_system, false);
-
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
 
         let text_area = TextArea {
             buffer: &buffer,
@@ -302,7 +308,7 @@ impl RenderHarness {
         self.renderer.prepare(
             &self.device,
             &self.queue,
-            &mut encoder,
+            encoder,
             &mut self.font_system,
             &mut self.atlas,
             &self.viewport,

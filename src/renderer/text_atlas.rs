@@ -304,8 +304,10 @@ impl<K: Clone + Eq + std::hash::Hash> TextAtlas<K> {
     }
 
     /// Plan decorations across all recorded and replayed streams, upload the
-    /// sealed atlas, and encode their blur passes. Submit the encoder before
-    /// drawing. Supply each participating renderer exactly once.
+    /// sealed atlas, and encode raster copies and blur passes. Supply each
+    /// participating renderer exactly once. Submit these commands in atlas
+    /// frame order before dependent draws, even when skipping this draw.
+    /// Later frames may reuse the copied pixels.
     pub fn finish_frame<'r, T: 'r>(
         &mut self,
         device: &Device,
@@ -336,7 +338,7 @@ impl<K: Clone + Eq + std::hash::Hash> TextAtlas<K> {
         for renderer in &mut renderers {
             renderer.emit(device, queue, self);
         }
-        self.flush_uploads(queue, true);
+        self.flush_uploads(queue, encoder, true);
         self.frame_state = FrameState::Sealed;
         self.participants = 0;
         for renderer in renderers {
@@ -362,7 +364,15 @@ impl<K: Clone + Eq + std::hash::Hash> TextAtlas<K> {
         }
     }
 
-    pub(crate) fn flush_uploads(&mut self, queue: &Queue, seal: bool) {
+    pub(crate) fn flush_uploads(
+        &mut self,
+        queue: &Queue,
+        encoder: &mut CommandEncoder,
+        seal: bool,
+    ) {
+        if let Some(raster) = &mut self.raster {
+            raster.encode_copies(encoder);
+        }
         let frame = if seal {
             self.core.seal()
         } else {

@@ -585,8 +585,10 @@ impl<T, K: Clone + Eq + Hash> TextRenderer<T, K> {
 
     /// Prepare text areas for rendering, with per-glyph depth mapping.
     ///
-    /// Prepares one stream immediately. Submit the encoder before drawing,
-    /// since it carries any requested blur passes. Use the atlas frame API
+    /// Prepares one stream immediately. Submit the raster copies and blur
+    /// passes in preparation order before dependent draws, even when
+    /// skipping this draw. Later prepares can reuse the copied pixels.
+    /// Use the atlas frame API
     /// to plan and upload once for all renderers sharing an atlas.
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_with_depth<'a, H: TextHost<RasterToken = T, ImageKey = K, Source: 'a>>(
@@ -606,7 +608,7 @@ impl<T, K: Clone + Eq + Hash> TextRenderer<T, K> {
         self.border_requirements(&mut requirements);
         atlas.plan_borders(requirements);
         self.emit(device, queue, atlas);
-        atlas.flush_uploads(queue, false);
+        atlas.flush_uploads(queue, encoder, false);
         self.finish(device, queue, encoder, atlas);
         Ok(())
     }
@@ -1311,7 +1313,8 @@ impl<T, K: Clone + Eq + Hash> TextRenderer<T, K> {
         }
     }
 
-    /// Prepares all of the provided text areas for rendering.
+    /// Prepares all of the provided text areas for rendering. Submit the
+    /// encoder as described in [`Self::prepare_with_depth`].
     #[allow(clippy::too_many_arguments)] // matches cryoglyph's API
     pub fn prepare<'a, H: TextHost<RasterToken = T, ImageKey = K, Source: 'a>>(
         &mut self,

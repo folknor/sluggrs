@@ -149,6 +149,7 @@ fn main() {
                 &mut swash_cache,
             )
             .expect("prepare failed");
+        queue.submit([encoder.finish()]);
     }
 
     eprintln!("glyphs={}", atlas.glyph_count());

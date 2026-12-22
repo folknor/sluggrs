@@ -41,7 +41,8 @@ impl TextHost for Host {
             height: MASK_SIZE as f32,
             baseline: 0.0,
             coverage: None,
-            glyphs: keys.clone()
+            glyphs: keys
+                .clone()
                 .map(|key| Glyph {
                     face: 0,
                     id: u32::from(u16::MAX) + 1,
@@ -205,7 +206,14 @@ fn main() {
         );
         let mut encoder = device.create_command_encoder(&Default::default());
         let record_started = Instant::now();
-        record(&queue, &mut host, &mut atlas, &mut renderer, &viewport, &(0..DISTINCT));
+        record(
+            &queue,
+            &mut host,
+            &mut atlas,
+            &mut renderer,
+            &viewport,
+            &(0..DISTINCT),
+        );
         let record_time = record_started.elapsed();
         atlas.finish_frame(&device, &queue, &mut encoder, [&mut renderer]);
         let before_submit = Memory::read();
@@ -229,7 +237,10 @@ fn main() {
         }
     }
 
-    eprintln!("pressure_elapsed_ms={:.2}", started.elapsed().as_secs_f64() * 1e3);
+    eprintln!(
+        "pressure_elapsed_ms={:.2}",
+        started.elapsed().as_secs_f64() * 1e3
+    );
     eprintln!("atlas_limit={ATLAS_LIMIT}");
     eprintln!("mask_size={MASK_SIZE}");
     eprintln!("distinct_images={DISTINCT}");
@@ -250,12 +261,19 @@ fn main() {
 
     let measure = |name: &str, frames: &[(usize, Range<usize>)], warmup| {
         // Reset between workloads while keeping device and pipeline caches warm.
-        let mut atlas = TextAtlas::new(&device, &queue, &cache, wgpu::TextureFormat::Bgra8UnormSrgb);
-        atlas.set_raster_stamp(Some(RasterStamp { namespace: 0, generation: 0 }));
+        let mut atlas =
+            TextAtlas::new(&device, &queue, &cache, wgpu::TextureFormat::Bgra8UnormSrgb);
+        atlas.set_raster_stamp(Some(RasterStamp {
+            namespace: 0,
+            generation: 0,
+        }));
         let mut renderers = [0, 1].map(|_| {
             TextRenderer::new(&mut atlas, &device, wgpu::MultisampleState::default(), None)
         });
-        let mut host = Host { expensive: true, ..Default::default() };
+        let mut host = Host {
+            expensive: true,
+            ..Default::default()
+        };
         let mut requests = 0;
         let mut record_time = Duration::ZERO;
         let mut drained_time = Duration::ZERO;
@@ -279,8 +297,14 @@ fn main() {
         let count = frames.len() - warmup;
         eprintln!("{name}_frames={count}");
         eprintln!("{name}_image_requests={requests}");
-        eprintln!("{name}_record_avg_us={:.2}", record_time.as_secs_f64() * 1e6 / count as f64);
-        eprintln!("{name}_drained_avg_us={:.2}", drained_time.as_secs_f64() * 1e6 / count as f64);
+        eprintln!(
+            "{name}_record_avg_us={:.2}",
+            record_time.as_secs_f64() * 1e6 / count as f64
+        );
+        eprintln!(
+            "{name}_drained_avg_us={:.2}",
+            drained_time.as_secs_f64() * 1e6 / count as f64
+        );
     };
     // One resident mask at 1024; three more force growth and all four fit.
     measure("incremental_growth", &[(0, 0..1), (0, 0..4)], 1);

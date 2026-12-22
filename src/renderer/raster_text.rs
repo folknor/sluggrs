@@ -326,7 +326,7 @@ impl<K> Replacement<'_, K> {
         for (i, &slot) in self.plan.slots.iter().enumerate() {
             let Some(pos) = slot else { continue };
             let image = &self.images[i];
-            if image.pixels.is_some() {
+            if image.pixels.is_some() || image.append.is_some() {
                 continue;
             }
             let request = &self.requests[i];
@@ -363,8 +363,38 @@ impl<K> Replacement<'_, K> {
                 write(i, pos, data);
             }
         }
-        texture
+        // A winning layout may consist entirely of GPU copies.
+        Some(texture.unwrap_or_else(create))
     }
+
+    // Prefer extending the existing layout when it can still place every
+    // visible key. This also keeps inactive renderers' images resident.
+    fn extend_layout(&mut self, append: &RowPacker) -> bool {
+        let size = self.plan.packer.width;
+        if size <= append.width || self.plan.score.keys != self.images.len() {
+            return false;
+        }
+        let mut grown = append.clone();
+        grown.width = size;
+        grown.height = size;
+        let mut slots = Vec::with_capacity(self.images.len());
+        for (request, image) in self.requests.iter().zip(self.images) {
+            let [w, h] = request.size;
+            let Some(pos) = image.append.or_else(|| grown.allocate(w, h)) else {
+                return false;
+            };
+            slots.push(Some(pos));
+        }
+        self.plan.slots = slots;
+        self.plan.packer = grown;
+        true
+    }
+}
+
+struct AtlasCopies {
+    source: wgpu::Texture,
+    destination: wgpu::Texture,
+    regions: Vec<(Slot, Slot, [u32; 2])>,
 }
 
 /// Shared raster GPU resources, owned by `TextAtlas`.
@@ -374,6 +404,7 @@ pub(crate) struct RasterState<K> {
     pipeline_layout: wgpu::PipelineLayout,
     pipelines: Vec<(MultisampleState, Option<DepthStencilState>, RenderPipeline)>,
     atlas_texture: wgpu::Texture,
+    pending_copies: Vec<AtlasCopies>,
     atlas_view: wgpu::TextureView,
     bind_group_layout: BindGroupLayout,
     bind_group: BindGroup,
@@ -427,6 +458,7 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
             pipelines: Vec::new(),
             device: device.clone(),
             atlas_texture,
+            pending_copies: Vec::new(),
             atlas_view,
             bind_group_layout,
             bind_group,
@@ -757,7 +789,7 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
                     Some(image)
                 } else {
                     // Spill only into unused space, never overwriting a live
-                    // slot. A replacement may have to ask for these pixels again.
+                    // slot. Only spills without a slot may need a second fetch.
                     if let Some(pos) = slot {
                         upload(queue, &self.atlas_texture, pos, &image);
                     }
@@ -795,6 +827,7 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
                 && let Some(placed) = self.install_plan(
                     queue,
                     host,
+                    &append,
                     Replacement {
                         requests: &requests,
                         images: &images,
@@ -833,11 +866,11 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
     }
 
     // A replacement has a private binding until it actually beats append.
-    // Host pixels can be unavailable even when a slot was resident before.
     fn install_plan(
         &mut self,
         queue: &Queue,
         host: &mut impl TextHost<ImageKey = K>,
+        append: &RowPacker,
         mut replacement: Replacement<'_, K>,
     ) -> Option<usize> {
         let plan = &mut replacement.plan;
@@ -851,6 +884,7 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
             plan.packer.width = size;
             plan.packer.height = size;
         }
+        let preserve = replacement.extend_layout(append);
         let mut cache = HashMap::new();
         let texture = replacement.upload(
             |key| host.raster_image(key),
@@ -864,10 +898,63 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
                 );
             },
         )?;
+        let mut regions = Vec::new();
+        for (i, &slot) in replacement.plan.slots.iter().enumerate() {
+            let image = &replacement.images[i];
+            // A slot with no staged pixels is either resident or a spill
+            // already written into the old texture's unused space.
+            if let (Some(src), Some(dst), None) = (image.append, slot, &image.pixels) {
+                let size = replacement.requests[i].size;
+                regions.push((src, dst, size));
+                cache.insert(image.key.clone(), image.cached(size, dst));
+            }
+        }
+        let placed = cache.len();
+        if preserve {
+            for (key, glyph) in &self.glyph_cache {
+                if !cache.contains_key(key) {
+                    let pos = (glyph.atlas_x, glyph.atlas_y);
+                    regions.push((pos, pos, [glyph.atlas_w.into(), glyph.atlas_h.into()]));
+                }
+            }
+            self.glyph_cache.extend(cache);
+        } else {
+            self.glyph_cache = cache;
+        }
+        if !regions.is_empty() {
+            self.pending_copies.push(AtlasCopies {
+                source: self.atlas_texture.clone(),
+                destination: texture.clone(),
+                regions,
+            });
+        }
         self.install_texture(texture);
-        self.glyph_cache = cache;
         self.packer = replacement.plan.packer;
-        Some(self.glyph_cache.len())
+        Some(placed)
+    }
+
+    // Record order matters for A -> B -> C, even if renderers finish in
+    // reverse order or a stamp change has since retired the binding.
+    pub(super) fn encode_copies(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        for batch in self.pending_copies.drain(..) {
+            for ((sx, sy), (dx, dy), [width, height]) in batch.regions {
+                let mut src = batch.source.as_image_copy();
+                src.origin.x = sx.into();
+                src.origin.y = sy.into();
+                let mut dst = batch.destination.as_image_copy();
+                dst.origin.x = dx.into();
+                dst.origin.y = dy.into();
+                encoder.copy_texture_to_texture(
+                    src,
+                    dst,
+                    wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+        }
     }
 
     pub fn bind_group(&self) -> &BindGroup {
@@ -960,7 +1047,9 @@ fn create_atlas_texture(device: &Device, size: u32) -> wgpu::Texture {
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba8UnormSrgb,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     })
 }
@@ -1078,13 +1167,13 @@ mod tests {
             color: false,
             pixels: vec![255],
         };
-        // Two resident keys and one staged trigger. Losing either resident
-        // makes the new layout tie on uses and keys but lose on residency.
+        // Two unstaged keys and one staged trigger. Losing either reload
+        // ties the score of a competing two-key layout.
         let keys = [0, 1, 2];
-        let requests = keys.map(|key| Request {
+        let requests = keys.map(|_| Request {
             size: [1, 1],
             uses: 1,
-            resident: key != 0,
+            resident: false,
         });
         let images = keys.each_ref().map(|key| Image {
             key,

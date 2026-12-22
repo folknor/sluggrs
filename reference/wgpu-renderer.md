@@ -154,7 +154,7 @@ for atlas pressure accounting before refusing the stream.
 
 The raster host supplies an owned glyph token, a typed image key and a bitmap
 origin before bearings. The image provider is callable independently when
-the key misses or needs repacking. Its row stride is in bytes. Masks use one
+a key needs pixels. Its row stride is in bytes. Masks use one
 linear coverage byte per pixel. Color images use sRGB-encoded premultiplied
 RGBA8 compatible with the renderer's sRGB texture. A key must identify the
 same pixels, dimensions, bearings and interpretation for its namespace
@@ -210,6 +210,23 @@ previously resident keys among those placed. A tie preserves the current
 texture. Among fresh layouts the first best score wins, searching smaller
 sizes first. When a same-size replacement would evict other keys, the
 renderer grows the texture if possible so alternating streams can share it.
+When the expanded allocator can fit every visible key, it retains all
+existing slots, including images used only by other renderers. Otherwise
+the winning layout can relocate or evict keys.
+
+The renderer copies retained rectangles directly between textures, including
+images already uploaded into unused append slots. Copying only occupied
+rectangles keeps fresh uploads intact. A chain of replacements retains both
+ends of each copy until encoding in record order, independent of renderer
+finish order. Earlier draws keep their bindings. A replacement invalidates
+replay against the previous generation.
+
+Both immediate prepare and `finish_frame` encode copies on the caller's
+encoder. Submit these commands in atlas order before dependent draws, even
+if the current draw is skipped or has no blur. Later cache hits can depend
+on these copies. Queue writes precede the copies at submission. Recording
+never submits or waits on the queue.
+
 A replacement must still beat append after any failed pixel requests.
 The renderer uses remaining staging space to check reloads before
 allocating a texture. As soon as the best possible score can no longer win,
@@ -223,8 +240,8 @@ The renderer holds up to 16 MiB of deferred pixel buffers or one larger
 image alone. A separate 16 MiB budget holds newly visible pixels during
 planning. Both charge buffer capacity. The first image that fails to append
 is held separately even if it exceeds the budget. Beyond the visible budget
-the renderer can upload directly to unused append slots. Replacement may
-require another provider call for spilled or previously resident images.
+the renderer can upload directly to unused append slots. Only selected
+images without staged pixels or a source slot need another provider call.
 The renderer validates their dimensions, bearings, format and row layout
 before uploading them. The budgets exclude temporary conversion buffers,
 GPU resources and queued writes. A tightly packed color image uploads

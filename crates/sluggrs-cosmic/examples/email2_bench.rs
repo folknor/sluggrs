@@ -323,10 +323,14 @@ fn main() {
     // Excludes device/font init and buffer building.
     let measured_start = Instant::now();
 
+    // Preserve atlas copies across prepares. Encoder setup and submission
+    // count toward elapsed_ms but stay outside the prepare timings.
+    let mut encoder = device.create_command_encoder(&Default::default());
+
     // -- Cold prepare: all caches empty --
     let cold_start = Instant::now();
     harness
-        .prepare_areas(&text_areas)
+        .prepare_areas(&mut encoder, &text_areas)
         .expect("Cold prepare failed");
     let cold_us = cold_start.elapsed().as_micros();
 
@@ -346,10 +350,12 @@ fn main() {
     let warm_start = Instant::now();
     for _ in 0..warm_iterations {
         harness
-            .prepare_areas(&text_areas)
+            .prepare_areas(&mut encoder, &text_areas)
             .expect("Warm prepare failed");
     }
     let warm_avg_us = warm_start.elapsed().as_micros() / warm_iterations as u128;
+
+    queue.submit([encoder.finish()]);
 
     // -- GPU render --
     for _ in 0..5 {
@@ -558,15 +564,15 @@ impl RenderHarness {
         }
     }
 
-    fn prepare_areas(&mut self, areas: &[TextArea]) -> Result<(), sluggrs_cosmic::PrepareError> {
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-
+    fn prepare_areas(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        areas: &[TextArea],
+    ) -> Result<(), sluggrs_cosmic::PrepareError> {
         self.renderer.prepare_with_identities(
             &self.device,
             &self.queue,
-            &mut encoder,
+            encoder,
             &mut self.font_system,
             &mut self.atlas,
             &self.viewport,

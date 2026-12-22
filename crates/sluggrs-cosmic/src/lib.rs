@@ -154,6 +154,8 @@ impl TextAtlas {
         }
     }
 
+    /// Submit these commands in atlas order before dependent draws, even
+    /// when skipping this draw. Later frames may reuse copied bitmap pixels.
     pub fn finish_frame<'a>(
         &mut self,
         device: &Device,
@@ -216,6 +218,8 @@ impl TextRenderer {
         }
     }
 
+    /// Submit these commands in atlas order before dependent draws, even
+    /// when skipping this draw. Later frames may reuse copied bitmap pixels.
     #[allow(clippy::too_many_arguments)]
     pub fn prepare<'a>(
         &mut self,
@@ -241,6 +245,8 @@ impl TextRenderer {
         )
     }
 
+    /// Submit these commands in atlas order before dependent draws, even
+    /// when skipping this draw. Later frames may reuse copied bitmap pixels.
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_with_depth<'a>(
         &mut self,
@@ -267,6 +273,8 @@ impl TextRenderer {
         )
     }
 
+    /// Submit these commands in atlas order before dependent draws, even
+    /// when skipping this draw. Later frames may reuse copied bitmap pixels.
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_with_identities<'a>(
         &mut self,

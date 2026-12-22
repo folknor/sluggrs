@@ -553,39 +553,122 @@ fn assert_packing_pixels(pixels: &[[u8; 4]], expected: &[u8]) {
 
 #[test]
 #[ignore = "Requires GPU or software renderer (wgpu adapter)"]
-fn raster_packing_keeps_the_old_binding_if_a_resident_cannot_be_reloaded() {
-    let mut gpu = packing_fixture(2048);
-    let mut host = packing_host(&[[700, 700]; 2]);
-    let seeds = [mask(0), mask(1)];
-    host.one_shot_image = Some(0);
-    record_packing(&mut gpu, &mut host, &seeds[..1]);
-    let original = render_frame(&mut gpu);
+fn raster_growth_chains_copies_before_finish_and_preserves_prepared_bindings() {
+    let mut gpu = packing_fixture(3072);
+    let mut host = packing_host(&[[700, 700], [1200, 1200], [2200, 512]]);
+    host.one_shot_images = true;
+    let mut first = TextRenderer::new(&mut gpu.atlas, &gpu.device, Default::default(), None);
+    let mut second = TextRenderer::new(&mut gpu.atlas, &gpu.device, Default::default(), None);
+    let [a, b, c] = [mask(0), mask(1), mask(2)];
 
-    let mut observer = TextRenderer::new(
-        &mut gpu.atlas,
-        &gpu.device,
-        wgpu::MultisampleState::default(),
-        None,
+    // No submit between records. A is written to the initial texture,
+    // copied twice, and B is copied from the intermediate texture. Each
+    // renderer must still draw from its own binding after the last growth.
+    gpu.atlas.begin_frame();
+    first
+        .record_with_depth(
+            &gpu.queue,
+            &mut host,
+            &mut gpu.atlas,
+            &gpu.viewport,
+            [packing_area(&a, 0)],
+            |_| 0.5,
+        )
+        .expect("record at 1024");
+    second
+        .record_with_depth(
+            &gpu.queue,
+            &mut host,
+            &mut gpu.atlas,
+            &gpu.viewport,
+            [packing_area(&b, 1), packing_area(&a, 2)],
+            |_| 0.5,
+        )
+        .expect("grow to 2048");
+    gpu.record(
+        &mut host,
+        [
+            packing_area(&c, 3),
+            packing_area(&b, 4),
+            packing_area(&a, 5),
+        ],
+        |_| 0.5,
     );
-    std::mem::swap(&mut gpu.renderer, &mut observer);
-    record_packing(&mut gpu, &mut host, &seeds);
-    assert_eq!(host.image_requests, [0, 1, 0]);
-    assert!(render_frame(&mut gpu) == original);
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    // Finish order must not determine copy order.
+    gpu.atlas.finish_frame(
+        &gpu.device,
+        &gpu.queue,
+        &mut encoder,
+        [&mut gpu.renderer, &mut second, &mut first],
+    );
+    let pixels = common::render_bgra(&gpu.device, &gpu.queue, encoder, [800, 800], 1, |pass| {
+        for renderer in [&first, &second, &gpu.renderer] {
+            renderer
+                .render(&gpu.atlas, &gpu.viewport, pass)
+                .expect("render");
+        }
+    });
+    gpu.atlas.trim();
+    assert_packing_pixels(&pixels, &[0, 1, 0, 2, 1, 0].map(packing_alpha));
+    assert_eq!(host.image_requests, [0, 1, 2]);
 
     gpu.atlas.begin_frame();
-    assert!(gpu.renderer.replay(&mut gpu.atlas, &gpu.viewport).is_err());
-    std::mem::swap(&mut gpu.renderer, &mut observer);
+    assert!(first.replay(&mut gpu.atlas, &gpu.viewport).is_err());
+    assert!(second.replay(&mut gpu.atlas, &gpu.viewport).is_err());
     gpu.renderer
         .replay(&mut gpu.atlas, &gpu.viewport)
-        .expect("old binding remains valid");
-    assert!(render_frame(&mut gpu) == original);
-
-    host.one_shot_image = None;
-    record_packing(&mut gpu, &mut host, &seeds);
+        .expect("latest binding contains all three keys");
     assert_packing_pixels(
         &render_frame(&mut gpu),
-        &[packing_alpha(0), packing_alpha(1)],
+        &[
+            0,
+            0,
+            0,
+            packing_alpha(2),
+            packing_alpha(1),
+            packing_alpha(0),
+        ],
     );
+}
+
+#[test]
+#[ignore = "Requires GPU or software renderer (wgpu adapter)"]
+fn raster_prepare_copies_one_shot_pixels_on_repack_and_growth() {
+    // The resident starts at x=501. The new 600px image cannot fit on
+    // either side without relocating it in a fixed 1024px texture.
+    for (limit, width) in [(1024, 600), (2048, 1200)] {
+        let mut gpu = packing_fixture(limit);
+        let mut host = packing_host(&[[500, 700], [400, 700], [width, 700]]);
+        host.one_shot_images = true;
+        let [stale, resident, new] = [mask(0), mask(1), mask(2)];
+        for (left, right) in [(&stale, &resident), (&resident, &new)] {
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            gpu.renderer
+                .prepare(
+                    &gpu.device,
+                    &gpu.queue,
+                    &mut encoder,
+                    &mut host,
+                    &mut gpu.atlas,
+                    &gpu.viewport,
+                    [packing_area(left, 0), packing_area(right, 1)],
+                )
+                .expect("prepare bitmap pair");
+            let pixels =
+                common::render_bgra(&gpu.device, &gpu.queue, encoder, [800, 800], 1, |pass| {
+                    gpu.renderer
+                        .render(&gpu.atlas, &gpu.viewport, pass)
+                        .expect("render");
+                });
+            gpu.atlas.trim();
+            assert_packing_pixels(
+                &pixels,
+                &[packing_alpha(left.metadata), packing_alpha(right.metadata)],
+            );
+        }
+        assert_eq!(host.image_requests, [0, 1, 2]);
+    }
 }
 
 #[test]
@@ -597,7 +680,7 @@ fn raster_packing_grows_to_accommodate_alternating_streams() {
         record_packing(&mut gpu, &mut host, &[mask(key)]);
         assert_packing_pixels(&render_frame(&mut gpu), &[packing_alpha(key)]);
     }
-    assert_eq!(host.image_requests, [0, 1, 0]);
+    assert_eq!(host.image_requests, [0, 1]);
 }
 
 #[test]
@@ -842,13 +925,13 @@ fn raster_packing_bounds_visible_staging_and_pins_the_growth_trigger() {
         ready: true,
         mask_capacities: HashMap::from([(0, DEFERRED_LIMIT), (1, 1)]),
         solid_masks: HashMap::from([(2, ([1024, 1024], 160)), (3, ([1023, 1024], 200))]),
-        one_shot_image: Some(2),
+        one_shot_image: Some(1),
         ..Default::default()
     };
     // The first pixel consumes the staging budget. The second spills to
     // an unused slot. Key 2 triggers growth, and key 3 has no append slot.
     record_packing(&mut gpu, &mut host, &[mask(0), mask(1), mask(2), mask(3)]);
-    assert_eq!(host.image_requests, [0, 1, 2, 3, 1, 3]);
+    assert_eq!(host.image_requests, [0, 1, 2, 3, 3]);
     let pixels = render_frame(&mut gpu);
     for (lane, alpha) in [255, 255, 160, 200].into_iter().enumerate() {
         let x = lane * 8;
@@ -1295,8 +1378,8 @@ fn mixed_paint_order() {
     );
     assert_eq!(
         host.image_requests,
-        [3, 2, 1],
-        "growth must restore the resident image without asking for the empty image again"
+        [3, 2],
+        "growth copies the resident and asks for the empty image only once"
     );
     assert_eq!(visible_white(&mut gpu), plain);
     gpu.atlas.begin_frame();

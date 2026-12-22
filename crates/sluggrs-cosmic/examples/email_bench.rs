@@ -236,10 +236,14 @@ fn main() {
     // Excludes device/font init and buffer building.
     let measured_start = Instant::now();
 
+    // Preserve atlas copies across prepares. Encoder setup and submission
+    // count toward elapsed_ms but stay outside the prepare timings.
+    let mut encoder = device.create_command_encoder(&Default::default());
+
     // -- Cold prepare: all caches empty --
     let cold_start = Instant::now();
     harness
-        .prepare_areas(&text_areas, false)
+        .prepare_areas(&mut encoder, &text_areas, false)
         .expect("Cold prepare failed");
     let cold_us = cold_start.elapsed().as_micros();
 
@@ -259,7 +263,7 @@ fn main() {
     let warm_start = Instant::now();
     for _ in 0..warm_iterations {
         harness
-            .prepare_areas(&text_areas, false)
+            .prepare_areas(&mut encoder, &text_areas, false)
             .expect("Warm prepare failed");
     }
     let warm_avg_us = warm_start.elapsed().as_micros() / warm_iterations as u128;
@@ -292,10 +296,12 @@ fn main() {
             })
             .collect();
         harness
-            .prepare_areas(&scroll_areas, i % 5 == 0)
+            .prepare_areas(&mut encoder, &scroll_areas, i % 5 == 0)
             .expect("Scroll prepare failed");
     }
     let scroll_avg_us = scroll_start.elapsed().as_micros() / scroll_iterations as u128;
+
+    queue.submit([encoder.finish()]);
 
     // -- GPU render --
     for _ in 0..5 {
@@ -557,17 +563,14 @@ impl RenderHarness {
 
     fn prepare_areas(
         &mut self,
+        encoder: &mut wgpu::CommandEncoder,
         areas: &[TextArea],
         replaced_last: bool,
     ) -> Result<(), sluggrs_cosmic::PrepareError> {
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-
         self.renderer.prepare_with_identities(
             &self.device,
             &self.queue,
-            &mut encoder,
+            encoder,
             &mut self.font_system,
             &mut self.atlas,
             &self.viewport,
