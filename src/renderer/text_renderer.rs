@@ -496,6 +496,7 @@ pub struct TextRenderer<T = (), K = ()> {
     /// Atlas identity recorded at construction; instance offsets cannot cross atlas instances.
     atlas_id: u64,
     // Raster fallback: per-frame instances drawn using TextAtlas's shared raster resources
+    raster_pipeline: RenderPipeline,
     raster_instances: Vec<RasterVertex>,
     raster_vertex_buffer: Buffer,
     raster_vertex_buffer_size: u64,
@@ -519,7 +520,8 @@ impl<T, K: Clone + Eq + Hash> TextRenderer<T, K> {
 
         let pipeline = atlas.get_or_create_pipeline(device, multisample, depth_stencil.clone());
 
-        atlas.init_raster(device, depth_stencil.clone(), multisample);
+        let raster_pipeline =
+            atlas.get_or_create_raster_pipeline(device, depth_stencil.clone(), multisample);
 
         let raster_vertex_buffer_size = 4096u64;
         let raster_vertex_buffer = device.create_buffer(&BufferDescriptor {
@@ -566,6 +568,7 @@ impl<T, K: Clone + Eq + Hash> TextRenderer<T, K> {
             pending_blurs: Vec::new(),
             raster_bind_group: None,
             atlas_id: atlas.id(),
+            raster_pipeline,
             raster_instances: Vec::new(),
             raster_vertex_buffer,
             raster_vertex_buffer_size,
@@ -1356,15 +1359,16 @@ impl<T, K: Clone + Eq + Hash> TextRenderer<T, K> {
                         pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
                     }
                     (DrawStream::Raster, DrawMode::Fill) => {
-                        atlas.render_raster_pass(
-                            viewport,
+                        pass.set_pipeline(&self.raster_pipeline);
+                        pass.set_bind_group(
+                            1,
                             self.raster_bind_group
                                 .as_ref()
                                 .expect("prepared raster binding"),
-                            pass,
-                            &self.raster_vertex_buffer,
-                            draw.range.clone(),
+                            &[],
                         );
+                        pass.set_vertex_buffer(0, self.raster_vertex_buffer.slice(..));
+                        pass.draw(0..4, draw.range.clone());
                         pass.set_bind_group(1, atlas.bind_group(), &[]);
                         continue;
                     }

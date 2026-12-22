@@ -113,20 +113,32 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_limit(wgpu::Limits::default().max_texture_dimension_2d)
+    }
+
+    fn with_limit(limit: u32) -> Self {
+        Self::with_options(limit, wgpu::MultisampleState::default())
+    }
+
+    fn with_options(limit: u32, multisample: wgpu::MultisampleState) -> Self {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             force_fallback_adapter: true,
             ..Default::default()
         }))
         .expect("GPU fixture adapter");
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-                .expect("GPU fixture device");
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_limits: wgpu::Limits {
+                max_texture_dimension_2d: limit,
+                ..Default::default()
+            },
+            ..Default::default()
+        }))
+        .expect("GPU fixture device");
         let cache = Cache::new(&device);
         let mut atlas =
             TextAtlas::new(&device, &queue, &cache, wgpu::TextureFormat::Bgra8UnormSrgb);
-        let renderer =
-            TextRenderer::new(&mut atlas, &device, wgpu::MultisampleState::default(), None);
+        let renderer = TextRenderer::new(&mut atlas, &device, multisample, None);
         let mut viewport = Viewport::new(&device, &cache);
         viewport.update(
             &queue,
@@ -328,8 +340,7 @@ fn raster_growth_does_not_remap_depth_and_stamp_invalidates_replay() {
     gpu.finish();
 }
 
-// The opaque red fallback covers the H. Only white vector paint contributes green.
-fn visible_white(gpu: &mut Fixture) -> usize {
+fn render_frame(gpu: &mut Fixture) -> Vec<[u8; 4]> {
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     gpu.atlas
         .finish_frame(&gpu.device, &gpu.queue, &mut encoder, [&mut gpu.renderer]);
@@ -340,8 +351,156 @@ fn visible_white(gpu: &mut Fixture) -> usize {
             .expect("render");
     });
     gpu.atlas.trim();
+    pixels
+}
+
+// The opaque red fallback covers the H. Only white vector paint contributes green.
+fn visible_white(gpu: &mut Fixture) -> usize {
+    let pixels = render_frame(gpu);
     assert!(pixels.iter().any(|p| p[2] == 255));
     pixels.iter().filter(|p| p[1] > 128).count()
+}
+
+fn mask(metadata: usize) -> Seed {
+    Seed {
+        id: u32::from(u16::MAX) + 1,
+        metadata,
+    }
+}
+
+#[test]
+#[ignore = "Requires GPU or software renderer (wgpu adapter)"]
+fn raster_pipeline_matches_each_renderer_on_a_shared_atlas() {
+    let mut gpu = Fixture::with_options(
+        2048,
+        wgpu::MultisampleState {
+            count: 4,
+            ..Default::default()
+        },
+    );
+    // The first renderer has already initialized the atlas for 4x MSAA.
+    // Render a mixed stream into a single-sampled target with a second one.
+    gpu.renderer = TextRenderer::new(
+        &mut gpu.atlas,
+        &gpu.device,
+        wgpu::MultisampleState::default(),
+        None,
+    );
+    let mut host = Host {
+        ready: true,
+        ..Default::default()
+    };
+    gpu.atlas.set_raster_stamp(Some(RasterStamp {
+        namespace: 1,
+        generation: 0,
+    }));
+    gpu.atlas.begin_frame();
+    gpu.record(
+        &mut host,
+        [area(&[seed('H', 0), mask(1)], None, 10.0)],
+        |_| 0.5,
+    );
+    assert_eq!(visible_white(&mut gpu), 0);
+}
+
+#[test]
+#[ignore = "Requires GPU or software renderer (wgpu adapter)"]
+fn raster_at_limit_reclaims_old_entries_and_retries_incomplete_streams() {
+    let mut gpu = Fixture::with_limit(2048);
+    let mut host = Host {
+        ready: true,
+        ..Default::default()
+    };
+    gpu.atlas.set_raster_stamp(Some(RasterStamp {
+        namespace: 1,
+        generation: 0,
+    }));
+    let masks = [mask(1), mask(2), mask(3), mask(4), mask(5)];
+
+    // Only four 700px masks can fit. A fifth alone should replace the old
+    // texture, draw on this very frame, and replay from the new texture.
+    gpu.atlas.begin_frame();
+    gpu.record(&mut host, [area(&masks[..4], None, 10.0)], |_| 0.5);
+    gpu.finish();
+    gpu.atlas.begin_frame();
+    gpu.record(&mut host, [area(&masks[4..], None, 10.0)], |_| 0.5);
+    assert_eq!(visible_white(&mut gpu), 0);
+    gpu.atlas.begin_frame();
+    gpu.renderer
+        .replay(&mut gpu.atlas, &gpu.viewport)
+        .expect("repacked stream replays");
+    assert_eq!(visible_white(&mut gpu), 0);
+
+    // A stream larger than the texture must terminate and refuse replay.
+    gpu.atlas.begin_frame();
+    gpu.record(&mut host, [area(&masks, None, 10.0)], |_| 0.5);
+    gpu.finish();
+    gpu.atlas.begin_frame();
+    assert!(gpu.renderer.replay(&mut gpu.atlas, &gpu.viewport).is_err());
+    gpu.record(&mut host, [area(&masks[..4], None, 10.0)], |_| 0.5);
+    assert_eq!(visible_white(&mut gpu), 0);
+    gpu.atlas.begin_frame();
+    gpu.renderer
+        .replay(&mut gpu.atlas, &gpu.viewport)
+        .expect("recovered stream replays");
+    gpu.finish();
+}
+
+#[test]
+#[ignore = "Requires GPU or software renderer (wgpu adapter)"]
+fn oversized_raster_cannot_replay_as_an_empty_stream() {
+    let mut gpu = Fixture::with_limit(512);
+    let mut host = Host {
+        ready: true,
+        ..Default::default()
+    };
+    gpu.atlas.set_raster_stamp(Some(RasterStamp {
+        namespace: 1,
+        generation: 0,
+    }));
+    gpu.atlas.begin_frame();
+    gpu.record(&mut host, [area(&[mask(1)], None, 10.0)], |_| 0.5);
+    gpu.finish();
+    gpu.atlas.begin_frame();
+    assert!(gpu.renderer.replay(&mut gpu.atlas, &gpu.viewport).is_err());
+    gpu.record(&mut host, [area(&[mask(1)], None, 10.0)], |_| 0.5);
+    gpu.finish();
+    assert_eq!(host.image_requests, [1, 1]);
+}
+
+#[test]
+#[ignore = "Requires GPU or software renderer (wgpu adapter)"]
+fn clipped_bitmaps_cannot_displace_visible_ones_at_capacity() {
+    let mut gpu = Fixture::with_limit(1024);
+    let mut host = Host {
+        ready: true,
+        ..Default::default()
+    };
+    gpu.atlas.set_raster_stamp(Some(RasterStamp {
+        namespace: 1,
+        generation: 0,
+    }));
+    // Only one mask fits. Move that cached mask offscreen and submit a
+    // second clipped cache miss before the visible glyph.
+    gpu.atlas.begin_frame();
+    gpu.record(&mut host, [area(&[mask(1)], None, 10.0)], |_| 0.5);
+    gpu.finish();
+    gpu.atlas.begin_frame();
+    gpu.record(
+        &mut host,
+        [
+            area(&[mask(1), mask(2)], None, 1200.0),
+            area(&[mask(3)], None, 10.0),
+        ],
+        |_| 0.5,
+    );
+    let pixels = render_frame(&mut gpu);
+    assert_eq!(pixels[30 * 800 + 10], [0, 0, 255, 255]);
+    gpu.atlas.begin_frame();
+    gpu.renderer
+        .replay(&mut gpu.atlas, &gpu.viewport)
+        .expect("visible stream replays");
+    gpu.finish();
 }
 
 #[test]

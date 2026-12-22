@@ -1,6 +1,6 @@
 //! Raster fallback for non-vector glyphs (emoji, bitmap fonts).
 //!
-//! Shared GPU resources (pipeline, atlas texture, glyph cache) live on
+//! Shared GPU resources (pipelines, atlas texture, glyph cache) live on
 //! `RasterState`, owned by `TextAtlas`. Per-frame instance data lives on
 //! `TextRenderer`, which draws using the shared resources.
 
@@ -13,8 +13,8 @@ use crate::renderer::input::{RasterImage, RasterPlacement, RasterResult, TextHos
 use std::mem;
 
 use wgpu::{
-    BindGroup, BindGroupLayout, Buffer, DepthStencilState, Device, MultisampleState, Queue,
-    RenderPass, RenderPipeline, TextureFormat,
+    BindGroup, BindGroupLayout, DepthStencilState, Device, MultisampleState, Queue, RenderPipeline,
+    TextureFormat,
 };
 
 const SHADER_SOURCE: &str = include_str!("raster_text.wgsl");
@@ -40,6 +40,23 @@ pub(crate) struct NonVectorGlyph<K> {
     pub color: [f32; 4],
     pub depth: f32,
     pub clip_bounds: [i32; 4],
+}
+
+impl<K> NonVectorGlyph<K> {
+    fn visible_rect(
+        &self,
+        size: [u32; 2],
+        bearing: [i32; 2],
+        scroll: [f32; 2],
+    ) -> Option<[f32; 4]> {
+        let rect = [
+            self.placement.origin[0] as f32 + bearing[0] as f32,
+            self.placement.origin[1] as f32 - bearing[1] as f32,
+            size[0] as f32,
+            size[1] as f32,
+        ];
+        raster_rect_visible(rect, scroll, self.clip_bounds).then_some(rect)
+    }
 }
 
 /// Consecutive visible bitmaps inserted before a vector instance (or at
@@ -84,24 +101,23 @@ impl RowPacker {
     }
 
     fn allocate(&mut self, w: u32, h: u32) -> Option<(u16, u16)> {
-        if w == 0 || h == 0 || w > self.width {
+        if w == 0 || h == 0 || w > self.width || h > self.height {
             return None;
         }
-        // 1px gutter between glyphs prevents bilinear filter bleeding
-        let padded_w = w + 1;
-        let padded_h = h + 1;
-        if self.cursor_x + padded_w > self.width {
-            self.cursor_y += self.row_height;
-            self.cursor_x = 0;
-            self.row_height = 0;
-        }
-        if self.cursor_y + padded_h > self.height {
+        // Leave a one-pixel gutter between glyphs. The texture edge itself
+        // needs no padding, so a device-sized image fits an empty texture.
+        let (x, y, row_height) = if self.cursor_x + w > self.width {
+            (0, self.cursor_y + self.row_height, 0)
+        } else {
+            (self.cursor_x, self.cursor_y, self.row_height)
+        };
+        if y + h > self.height {
             return None;
         }
-        let pos = (self.cursor_x as u16, self.cursor_y as u16);
-        self.cursor_x += padded_w;
-        self.row_height = self.row_height.max(padded_h);
-        Some(pos)
+        self.cursor_x = x + w + 1;
+        self.cursor_y = y;
+        self.row_height = row_height.max(h + 1);
+        Some((x as u16, y as u16))
     }
 
     fn reset(&mut self, width: u32, height: u32) {
@@ -116,12 +132,15 @@ impl RowPacker {
 /// Shared raster GPU resources, owned by `TextAtlas`.
 pub(crate) struct RasterState<K> {
     device: Device,
-    pipeline: RenderPipeline,
+    shader: wgpu::ShaderModule,
+    pipeline_layout: wgpu::PipelineLayout,
+    pipelines: Vec<(MultisampleState, Option<DepthStencilState>, RenderPipeline)>,
     atlas_texture: wgpu::Texture,
     atlas_view: wgpu::TextureView,
     bind_group_layout: BindGroupLayout,
     bind_group: BindGroup,
     atlas_size: u32,
+    max_size: u32,
     packer: RowPacker,
     glyph_cache: HashMap<K, CachedGlyph>,
     frame_used: HashSet<K>,
@@ -129,13 +148,7 @@ pub(crate) struct RasterState<K> {
 }
 
 impl<K: Clone + Eq + Hash> RasterState<K> {
-    pub fn new(
-        device: &Device,
-        format: TextureFormat,
-        uniforms_layout: &wgpu::BindGroupLayout,
-        depth_stencil: Option<DepthStencilState>,
-        multisample: MultisampleState,
-    ) -> Self {
+    pub fn new(device: &Device, uniforms_layout: &wgpu::BindGroupLayout) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("raster text shader"),
             source: wgpu::ShaderSource::Wgsl(SHADER_SOURCE.into()),
@@ -169,11 +182,55 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
             immediate_size: 0,
         });
 
+        let max_size = device
+            .limits()
+            .max_texture_dimension_2d
+            .min(u32::from(u16::MAX));
+        let atlas_size = INITIAL_ATLAS_SIZE.min(max_size);
+        let atlas_texture = create_atlas_texture(device, atlas_size);
+        let atlas_view = atlas_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let sampler = create_sampler(device);
+        let bind_group = create_bind_group(device, &bind_group_layout, &atlas_view, &sampler);
+
+        Self {
+            shader,
+            pipeline_layout,
+            pipelines: Vec::new(),
+            device: device.clone(),
+            atlas_texture,
+            atlas_view,
+            bind_group_layout,
+            bind_group,
+            atlas_size,
+            max_size,
+            packer: RowPacker::new(atlas_size, atlas_size),
+            glyph_cache: HashMap::new(),
+            frame_used: HashSet::new(),
+            generation: 0,
+        }
+    }
+
+    /// Format is fixed by the owning atlas. Each renderer chooses its own
+    /// sample count, sample mask and depth/stencil behavior.
+    pub fn get_or_create_pipeline(
+        &mut self,
+        format: TextureFormat,
+        multisample: MultisampleState,
+        depth_stencil: Option<DepthStencilState>,
+    ) -> RenderPipeline {
+        if let Some((_, _, pipeline)) = self
+            .pipelines
+            .iter()
+            .find(|(ms, ds, _)| *ms == multisample && *ds == depth_stencil)
+        {
+            return pipeline.clone();
+        }
+        let device = &self.device;
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("raster text pipeline"),
-            layout: Some(&pipeline_layout),
+            layout: Some(&self.pipeline_layout),
             vertex: wgpu::VertexState {
-                module: &shader,
+                module: &self.shader,
                 entry_point: Some("vs_main"),
                 buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: mem::size_of::<RasterVertex>() as u64,
@@ -214,7 +271,7 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             },
             fragment: Some(wgpu::FragmentState {
-                module: &shader,
+                module: &self.shader,
                 entry_point: Some("fs_main"),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
@@ -227,30 +284,15 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
                 topology: wgpu::PrimitiveTopology::TriangleStrip,
                 ..Default::default()
             },
-            depth_stencil,
+            depth_stencil: depth_stencil.clone(),
             multisample,
             multiview_mask: None,
             cache: None,
         });
 
-        let atlas_texture = create_atlas_texture(device, INITIAL_ATLAS_SIZE);
-        let atlas_view = atlas_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let sampler = create_sampler(device);
-        let bind_group = create_bind_group(device, &bind_group_layout, &atlas_view, &sampler);
-
-        Self {
-            pipeline,
-            device: device.clone(),
-            atlas_texture,
-            atlas_view,
-            bind_group_layout,
-            bind_group,
-            atlas_size: INITIAL_ATLAS_SIZE,
-            packer: RowPacker::new(INITIAL_ATLAS_SIZE, INITIAL_ATLAS_SIZE),
-            glyph_cache: HashMap::new(),
-            frame_used: HashSet::new(),
-            generation: 0,
-        }
+        self.pipelines
+            .push((multisample, depth_stencil, pipeline.clone()));
+        pipeline
     }
 
     /// Rasterize non-vector glyphs and return per-instance vertex data.
@@ -265,18 +307,27 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
     ) -> (Vec<RasterVertex>, Vec<K>, bool) {
         let mut instances = Vec::new();
         let mut keys = Vec::new();
-        let mut unavailable = false;
+        // Only entries predating this stream can be reclaimed. Growth or a
+        // single repack discards all of them, even if this stream cannot fit.
+        let mut may_repack = !self.glyph_cache.is_empty();
 
         'restart: loop {
             runs.clear();
             instances.clear();
             keys.clear();
-            let mut grew = false;
+            let mut unavailable = false;
 
             for nv in glyphs {
                 let key = &nv.placement.key;
-                let cached = if let Some(&cached) = self.glyph_cache.get(key) {
-                    cached
+                let (cached, [x, y, w_f, h_f]) = if let Some(&cached) = self.glyph_cache.get(key) {
+                    let Some(rect) = nv.visible_rect(
+                        [cached.atlas_w.into(), cached.atlas_h.into()],
+                        [cached.placement_left, cached.placement_top],
+                        scroll,
+                    ) else {
+                        continue;
+                    };
+                    (cached, rect)
                 } else {
                     let image = match host.raster_image(key) {
                         RasterResult::Image(image) => image,
@@ -287,26 +338,53 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
                         }
                     };
                     let [w, h] = image.size;
+                    if w == 0 || h == 0 {
+                        continue;
+                    }
+                    // The host can supply unknown coverage. Once we have the
+                    // bearings, cull before a clipped image takes atlas space.
+                    let Some(rect) = nv.visible_rect(image.size, image.bearing, scroll) else {
+                        continue;
+                    };
+                    if w.max(h) > self.max_size {
+                        log::warn!("Raster glyph {w}x{h} exceeds the atlas size limit");
+                        unavailable = true;
+                        continue;
+                    }
                     let Some(rgba_data) = to_rgba(&image) else {
                         unavailable = true;
                         continue;
                     };
-                    if w == 0 || h == 0 {
-                        continue;
-                    }
 
+                    let mut grew = false;
                     let (ax, ay) = match self.packer.allocate(w, h) {
                         Some(pos) => pos,
-                        None => {
-                            if !self.grow_atlas() {
-                                log::warn!("Raster atlas exhausted, dropping glyph");
-                                continue;
-                            }
+                        None if self.atlas_size < self.max_size => {
+                            let size = (self.atlas_size * 2).max(w).max(h).min(self.max_size);
+                            self.replace_texture(size);
+                            may_repack = false;
                             grew = true;
-                            match self.packer.allocate(w, h) {
-                                Some(pos) => pos,
-                                None => continue,
+                            self.packer
+                                .allocate(w, h)
+                                .expect("image fits fresh texture")
+                        }
+                        None => {
+                            if may_repack {
+                                may_repack = false;
+                                // Only the visible prefix has claimed space in
+                                // this stream. A cached candidate may be clipped.
+                                let used: HashSet<_> = keys.iter().collect();
+                                if used.len() < self.glyph_cache.len() {
+                                    // Already prepared renderers keep the old binding.
+                                    self.replace_texture(self.atlas_size);
+                                    continue 'restart;
+                                }
                             }
+                            // Even an empty stream must refuse replay if packing
+                            // dropped a glyph. A later record can reclaim space.
+                            log::warn!("Raster atlas exhausted, dropping glyph");
+                            unavailable = true;
+                            continue;
                         }
                     };
 
@@ -345,18 +423,11 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
                         is_color,
                     };
                     let _ = self.glyph_cache.insert(key.clone(), cached);
-                    cached
+                    if grew {
+                        continue 'restart;
+                    }
+                    (cached, rect)
                 };
-
-                let x = nv.placement.origin[0] as f32 + cached.placement_left as f32;
-                let y = nv.placement.origin[1] as f32 - cached.placement_top as f32;
-
-                // Cull against clip bounds
-                let w_f = cached.atlas_w as f32;
-                let h_f = cached.atlas_h as f32;
-                if !raster_rect_visible([x, y, w_f, h_f], scroll, nv.clip_bounds) {
-                    continue;
-                }
 
                 let color = if cached.is_color {
                     // Color emoji: vertex color is alpha-only tint
@@ -398,35 +469,13 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
                 });
             }
 
-            if grew {
-                continue 'restart;
-            }
-            break;
+            self.frame_used.extend(keys.iter().cloned());
+            return (instances, keys, unavailable);
         }
-
-        self.frame_used.extend(keys.iter().cloned());
-        (instances, keys, unavailable)
     }
 
     pub fn bind_group(&self) -> &BindGroup {
         &self.bind_group
-    }
-
-    /// Set the raster pipeline and atlas bind group, then draw from the
-    /// caller's vertex buffer.
-    pub fn render_pass(
-        &self,
-        viewport_bind_group: &BindGroup,
-        binding: &BindGroup,
-        pass: &mut RenderPass<'_>,
-        vertex_buffer: &Buffer,
-        range: std::ops::Range<u32>,
-    ) {
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, viewport_bind_group, &[]);
-        pass.set_bind_group(1, binding, &[]);
-        pass.set_vertex_buffer(0, vertex_buffer.slice(..));
-        pass.draw(0..4, range);
     }
 
     pub fn generation(&self) -> u64 {
@@ -451,18 +500,7 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
     }
 
     pub fn reset(&mut self) {
-        self.replace_texture(INITIAL_ATLAS_SIZE);
-    }
-
-    fn grow_atlas(&mut self) -> bool {
-        let max_dim = self.device.limits().max_texture_dimension_2d;
-        let new_size = (self.atlas_size * 2).min(max_dim);
-        if new_size == self.atlas_size {
-            log::error!("Raster atlas at device max {max_dim}, cannot grow");
-            return false;
-        }
-        self.replace_texture(new_size);
-        true
+        self.replace_texture(INITIAL_ATLAS_SIZE.min(self.max_size));
     }
 
     fn replace_texture(&mut self, new_size: u32) {
@@ -580,7 +618,18 @@ fn to_rgba(image: &RasterImage) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::raster_rect_visible;
+    use super::{RowPacker, raster_rect_visible};
+
+    #[test]
+    fn exact_fit_needs_no_trailing_gutter_and_failed_allocations_consume_nothing() {
+        let mut packer = RowPacker::new(10, 10);
+        assert_eq!(packer.allocate(4, 10), Some((0, 0)));
+        assert_eq!(packer.allocate(6, 10), None);
+        assert_eq!(packer.allocate(5, 10), Some((5, 0)));
+        assert_eq!(packer.allocate(1, 1), None);
+        packer.reset(10, 10);
+        assert_eq!(packer.allocate(10, 10), Some((0, 0)));
+    }
 
     #[test]
     fn raster_culling_applies_scroll_to_position_not_clip() {

@@ -2,7 +2,7 @@ use crate::{Atlas, BlobCacheStats, FontKey, OutlineKey, Resolved, SupplementKind
 use rustc_hash::FxHashMap;
 use wgpu::{
     BindGroup, Buffer, CommandEncoder, DepthStencilState, Device, MultisampleState, Queue,
-    RenderPass, RenderPipeline, TextureFormat,
+    RenderPipeline, TextureFormat,
 };
 
 use crate::renderer::gpu_cache::Cache;
@@ -10,7 +10,6 @@ use crate::renderer::input::{Face, RasterStamp, TextHost};
 use crate::renderer::raster_text::{NonVectorGlyph, RasterRun, RasterState, RasterVertex};
 use crate::renderer::text_renderer::{BorderCapacity as BorderRequirement, TextRenderer};
 use crate::renderer::types::ColorMode;
-use crate::renderer::viewport::Viewport;
 
 const INITIAL_BUFFER_CAPACITY: u32 = 131_072;
 const BORDER: SupplementKind = SupplementKind(0);
@@ -404,22 +403,15 @@ impl<K: Clone + Eq + std::hash::Hash> TextAtlas<K> {
         self.uploaded_bytes
     }
 
-    /// Lazily initialize raster pipeline. Called from TextRenderer::new().
-    pub(crate) fn init_raster(
+    pub(crate) fn get_or_create_raster_pipeline(
         &mut self,
         device: &Device,
         depth_stencil: Option<DepthStencilState>,
         multisample: MultisampleState,
-    ) {
-        if self.raster.is_none() {
-            self.raster = Some(RasterState::new(
-                device,
-                self.format,
-                self.cache.uniforms_layout(),
-                depth_stencil,
-                multisample,
-            ));
-        }
+    ) -> RenderPipeline {
+        self.raster
+            .get_or_insert_with(|| RasterState::new(device, self.cache.uniforms_layout()))
+            .get_or_create_pipeline(self.format, multisample, depth_stencil)
     }
 
     /// Rasterize non-vector glyphs and return per-instance vertex data.
@@ -454,27 +446,6 @@ impl<K: Clone + Eq + std::hash::Hash> TextAtlas<K> {
 
     pub(crate) fn raster_bind_group(&self) -> Option<&BindGroup> {
         self.raster.as_ref().map(RasterState::bind_group)
-    }
-
-    /// Set the raster pipeline and atlas bind group, then draw from the
-    /// caller's vertex buffer.
-    pub(crate) fn render_raster_pass(
-        &self,
-        viewport: &Viewport,
-        binding: &BindGroup,
-        pass: &mut RenderPass<'_>,
-        vertex_buffer: &Buffer,
-        range: std::ops::Range<u32>,
-    ) {
-        if let Some(raster) = &self.raster {
-            raster.render_pass(
-                viewport.bind_group_for(self.color_mode),
-                binding,
-                pass,
-                vertex_buffer,
-                range,
-            );
-        }
     }
 
     pub(crate) fn get_or_create_pipeline(
