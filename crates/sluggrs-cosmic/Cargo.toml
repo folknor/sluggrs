@@ -74,5 +74,9 @@ path = "examples/atlas_repopulate_bench.rs"
 name = "snapshot"
 path = "examples/snapshot.rs"
 
+[[example]]
+name = "raster_pressure"
+path = "examples/raster_pressure.rs"
+
 [lints]
 workspace = true

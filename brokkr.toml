@@ -209,3 +209,11 @@ script_file = "bench/example.lua"
 description = "GPU timing of bitmap glyphs at whole-pixel and fractional scroll"
 target = "bitmap_bench"
 profile = "release"
+
+[bench.raster-pressure]
+script_file = "bench/example.lua"
+description = "CPU record time and process memory under incomplete raster atlas streams"
+target = "raster_pressure"
+profile = "release"
+hotpath_features = ["hotpath"]
+alloc_features = ["hotpath-alloc"]

@@ -123,6 +123,7 @@ impl Plan {
 /// A tie keeps the current binding, then the smaller of two new textures.
 /// Try both historical growth orders, plus heuristics for full and partial
 /// streams. This is a bounded set of candidates, not an optimal bin solver.
+#[hotpath::measure]
 pub(super) fn replacement(
     current: u32,
     limit: u32,
