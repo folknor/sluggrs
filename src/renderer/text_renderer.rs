@@ -1,6 +1,6 @@
 use crate::GlyphInstance;
 use crate::renderer::input::{Color, RasterStamp, Run, TextHost};
-use crate::renderer::raster_text::{NonVectorGlyph, RasterRun, RasterVertex};
+use crate::renderer::raster_text::{ImageMemory, NonVectorGlyph, RasterRun, RasterVertex};
 use crate::renderer::text_atlas::TextAtlas;
 use crate::renderer::types::{
     DecorationExtents, DecorationMode, PhysicalDecoration, PrepareError, RenderError, TextArea,
@@ -505,6 +505,7 @@ pub struct TextRenderer<T = (), K = ()> {
     raster_vertex_buffer: Buffer,
     raster_vertex_buffer_size: u64,
     raster_runs: Vec<RasterRun>,
+    raster_memory: ImageMemory<K>,
 }
 
 impl<T, K: Clone + Eq + Hash> TextRenderer<T, K> {
@@ -578,6 +579,7 @@ impl<T, K: Clone + Eq + Hash> TextRenderer<T, K> {
             raster_vertex_buffer,
             raster_vertex_buffer_size,
             raster_runs: Vec::new(),
+            raster_memory: ImageMemory::default(),
         }
     }
 
@@ -853,8 +855,17 @@ impl<T, K: Clone + Eq + Hash> TextRenderer<T, K> {
             occurrences.get(id).is_some_and(|count| occurrence < count)
         });
 
-        let (raster_instances, raster_keys, unavailable) =
-            atlas.rasterize_glyphs(queue, host, &raster, scroll, &mut self.raster_runs);
+        if self.raster_stamp != raster_stamp {
+            self.raster_memory.clear();
+        }
+        let (raster_instances, raster_keys, unavailable) = atlas.rasterize_glyphs(
+            queue,
+            host,
+            &raster,
+            scroll,
+            &mut self.raster_runs,
+            &mut self.raster_memory,
+        );
         self.retryable_failure |= unavailable || !self.overflowed.is_empty();
         self.raster_instances = raster_instances;
         self.raster_keys = raster_keys;

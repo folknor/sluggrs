@@ -25,7 +25,8 @@ SOFTWARE.
 */
 
 // Core vector fill shader for axis-aligned screen-space glyph instances.
-// The vertex stage pads each quad by half a framebuffer pixel for coverage.
+// The vertex stage pads each quad by half a framebuffer pixel, plus the
+// outer sample offset when small-size supersampling is active.
 // Transform-aware dilation would require extending the current instance ABI.
 
 struct Params {

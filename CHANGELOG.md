@@ -15,7 +15,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Raster fallback uses each renderer's multisample and depth/stencil
   settings when several renderers share an atlas.
 - A full raster atlas can reclaim stale entries. A frame missing bitmaps
-  due to capacity limits now requires fresh preparation before reuse.
+  because the atlas is full now requires fresh preparation before reuse.
+  Bitmaps larger than the device texture limit are skipped for good.
+- Offscreen bitmap glyphs no longer take atlas space, and are rasterized
+  once instead of on every prepare.
 - Wide blurred shadows split into tiles that fit the device texture limit.
 - The wgpu renderer now draws raster fallback glyphs in submission order.
   Previously, a bitmap could cover later vector text and its decorations,

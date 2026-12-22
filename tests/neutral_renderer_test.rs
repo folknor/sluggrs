@@ -423,7 +423,9 @@ fn raster_at_limit_reclaims_old_entries_and_retries_incomplete_streams() {
     gpu.record(&mut host, [area(&masks[..4], None, 10.0)], |_| 0.5);
     gpu.finish();
     gpu.atlas.begin_frame();
+    host.image_requests.clear();
     gpu.record(&mut host, [area(&masks[4..], None, 10.0)], |_| 0.5);
+    assert_eq!(host.image_requests, [5], "repack must keep the new image");
     assert_eq!(visible_white(&mut gpu), 0);
     gpu.atlas.begin_frame();
     gpu.renderer
@@ -448,7 +450,7 @@ fn raster_at_limit_reclaims_old_entries_and_retries_incomplete_streams() {
 
 #[test]
 #[ignore = "Requires GPU or software renderer (wgpu adapter)"]
-fn oversized_raster_cannot_replay_as_an_empty_stream() {
+fn oversized_raster_is_settled_until_the_provider_changes() {
     let mut gpu = Fixture::with_limit(512);
     let mut host = Host {
         ready: true,
@@ -461,11 +463,95 @@ fn oversized_raster_cannot_replay_as_an_empty_stream() {
     gpu.atlas.begin_frame();
     gpu.record(&mut host, [area(&[mask(1)], None, 10.0)], |_| 0.5);
     gpu.finish();
+    // Preparing again cannot make it fit, so neither path should retry.
+    gpu.atlas.begin_frame();
+    gpu.renderer
+        .replay(&mut gpu.atlas, &gpu.viewport)
+        .expect("the stream is as complete as it can be");
+    gpu.finish();
+    gpu.atlas.begin_frame();
+    gpu.record(&mut host, [area(&[mask(1)], None, 10.0)], |_| 0.5);
+    gpu.finish();
+    assert_eq!(host.image_requests, [1]);
+
+    gpu.atlas.set_raster_stamp(Some(RasterStamp {
+        namespace: 1,
+        generation: 1,
+    }));
     gpu.atlas.begin_frame();
     assert!(gpu.renderer.replay(&mut gpu.atlas, &gpu.viewport).is_err());
     gpu.record(&mut host, [area(&[mask(1)], None, 10.0)], |_| 0.5);
     gpu.finish();
     assert_eq!(host.image_requests, [1, 1]);
+}
+
+#[test]
+#[ignore = "Requires GPU or software renderer (wgpu adapter)"]
+fn clipped_bitmaps_are_produced_once() {
+    let mut gpu = Fixture::with_limit(1024);
+    let mut host = Host {
+        ready: true,
+        ..Default::default()
+    };
+    gpu.atlas.set_raster_stamp(Some(RasterStamp {
+        namespace: 1,
+        generation: 0,
+    }));
+    for _ in 0..3 {
+        gpu.atlas.begin_frame();
+        gpu.record(&mut host, [area(&[mask(1)], None, 1200.0)], |_| 0.5);
+        gpu.finish();
+    }
+    assert_eq!(host.image_requests, [1]);
+
+    // Its pixels were not kept, so becoming visible costs one more request.
+    gpu.atlas.begin_frame();
+    gpu.record(&mut host, [area(&[mask(1)], None, 10.0)], |_| 0.5);
+    assert_eq!(host.image_requests, [1, 1]);
+    assert_eq!(visible_white(&mut gpu), 0);
+
+    // Now it is packed. Clip it again and let another mask take the only
+    // space. The repack and later records must cull it from memory.
+    host.image_requests.clear();
+    for _ in 0..2 {
+        gpu.atlas.begin_frame();
+        gpu.record(
+            &mut host,
+            [area(&[mask(1)], None, 1200.0), area(&[mask(2)], None, 10.0)],
+            |_| 0.5,
+        );
+        assert_eq!(visible_white(&mut gpu), 0);
+    }
+    assert_eq!(host.image_requests, [2]);
+}
+
+#[test]
+#[ignore = "Requires GPU or software renderer (wgpu adapter)"]
+fn bitmaps_touching_the_clip_edge_take_no_atlas_space() {
+    let mut gpu = Fixture::with_limit(1024);
+    let mut host = Host {
+        ready: true,
+        ..Default::default()
+    };
+    gpu.atlas.set_raster_stamp(Some(RasterStamp {
+        namespace: 1,
+        generation: 0,
+    }));
+    // The bearing of -3 puts the first mask's left edge exactly at x=800.
+    // Only one mask fits in the atlas.
+    gpu.atlas.begin_frame();
+    gpu.record(
+        &mut host,
+        [area(&[mask(1)], None, 803.0), area(&[mask(2)], None, 10.0)],
+        |_| 0.5,
+    );
+    let pixels = render_frame(&mut gpu);
+    assert_eq!(pixels[30 * 800 + 10], [0, 0, 255, 255]);
+    gpu.atlas.begin_frame();
+    gpu.renderer
+        .replay(&mut gpu.atlas, &gpu.viewport)
+        .expect("nothing visible is missing");
+    gpu.finish();
 }
 
 #[test]
@@ -589,8 +675,8 @@ fn mixed_paint_order() {
     );
     assert_eq!(
         host.image_requests,
-        [3, 2, 1, 3],
-        "growth must restart packing"
+        [3, 2, 1],
+        "growth must restart packing without asking for the empty image again"
     );
     assert_eq!(visible_white(&mut gpu), plain);
     gpu.atlas.begin_frame();

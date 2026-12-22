@@ -75,6 +75,65 @@ reference doc (verify each point against the code first):
   through stem darkening, so it is not paint-only for caching.
 
 
+## Raster fallback atlas
+
+Deferred from the clipped-bitmap fix after a design spar. The examples were
+worked out by hand against `RowPacker` and the restart loop in
+`src/renderer/raster_text.rs`; none has a test yet.
+
+- [ ] **Packing drops bitmaps that would fit** - the packer keeps one open
+  row, and growth packs the image that triggered it before restarting in
+  paint order. Once the texture is at its maximum and every packed entry
+  belongs to the visible stream, repacking is not attempted, so the loss
+  repeats on every prepare. Sizes are width x height in paint order:
+  - Max 2048, starting at 1024: 900x100, 1200x700, 800x1500 loses the
+    third. Paint order in an empty texture fits all three.
+  - Swapping the first two heights (900x700, 1200x100, 800x1500) works
+    today and fails in paint order. Reordering growth alone only trades one
+    case for the other.
+  - Max 1024: 600x510, 600x509, 400x508, 400x507 fits as two rows, but
+    tallest-first with a single open row loses the last. First-fit over all
+    open rows, tallest first, handles it.
+
+  Direction: separate resolving images from placing them, simulate
+  placements on a copy of the packer, then commit one. Constraints found:
+  - Keep the best partial candidate across all sizes. One 2048x2048 plus
+    nine 256x256 places nine at 1024 and one at 2048.
+  - Score partial candidates by visible occurrences, then distinct keys,
+    then residency. Replace the texture only for a strictly better score,
+    so a stream that never fits does not churn.
+  - Bound the pixels held between resolving and placing. A thousand
+    distinct 700x700 images is about 2 GB of RGBA.
+- [ ] **Growth decodes the visible prefix again** - copying the old texture
+  into the larger one on the GPU would keep every slot valid. Pending
+  `write_texture` calls flush ahead of a submit, so the order works out even
+  with the caller's encoder still open. But submitting inside `record` can
+  run completion callbacks synchronously while iced holds its atlas and
+  font-system locks, so the caller should control that submission.
+- [ ] **Edge pixels depend on atlas position** - at fractional scroll, a
+  glyph packed against the texture border clamps to its edge texel, while
+  one packed elsewhere filters into the transparent gutter (coverage 1
+  versus 0.75 at a 0.25 px offset). Any repack can move a glyph between the
+  two. Fix in `raster_text.wgsl` by making the exterior transparent
+  everywhere: interpolate the local texel coordinate `u` with origin and
+  size `n` passed flat, sample at `clamp(u, 0.5, n - 0.5)`, and multiply by
+  `clamp(min(u, n - u) + 0.5, 0, 1)` for each axis. That equals bilinear
+  filtering against a transparent border, down to one-texel glyphs. Test
+  1x1, 1xN, Nx1, masks and translucent color at fractional scroll.
+- [ ] **Renderers can evict each other at the size limit** - when the
+  bitmaps of two renderers sharing an atlas fit separately but not together,
+  each prepare repacks and discards the other's. The output is right, but
+  every frame allocates a full-size texture and rasterizes again. Needs
+  multiple atlas pages.
+- [ ] **Clipped then visible in one cold prepare** - a key whose first
+  occurrence is clipped is requested again for a visible one. If the host
+  cannot produce it the second time, the glyph is missing until the next
+  prepare, which replay refusal forces. Indexing occurrences by key would
+  avoid it.
+- [ ] **core-api.md describes iced as using explicit frames** - the inspected
+  fork copy still calls `prepare` and renders cached uploads directly. Check
+  against the fork's current state when the iced#1 migration lands.
+
 ## CPU - Cold path
 
 Baseline: 92 glyphs, ~1.8ms cold prepare on RTX 3080.

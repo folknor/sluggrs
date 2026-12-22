@@ -10,6 +10,7 @@ use std::{
 };
 
 use crate::renderer::input::{RasterImage, RasterPlacement, RasterResult, TextHost};
+use rustc_hash::FxHashMap;
 use std::mem;
 
 use wgpu::{
@@ -66,6 +67,76 @@ pub(crate) struct RasterRun {
     pub area: usize,
     pub before: u32,
     pub range: std::ops::Range<u32>,
+}
+
+/// What a renderer knows about an image without having it in the atlas.
+#[derive(Copy, Clone, Debug, PartialEq)]
+enum ImageState {
+    /// Empty, or too large for any texture on this device.
+    Never,
+    /// Has ink, but was outside the clip when last placed.
+    Clipped { size: [u32; 2], bearing: [i32; 2] },
+}
+
+/// Images one renderer has resolved but not packed, so that a glyph that
+/// stays offscreen is produced once and culled from its metrics after that.
+/// Owned per renderer so streams sharing an atlas cannot evict each other.
+/// Valid until the raster stamp changes, regardless of texture replacement.
+pub(crate) struct ImageMemory<K> {
+    entries: FxHashMap<K, (u64, ImageState)>,
+    record: u64,
+    touched: usize,
+}
+
+impl<K> Default for ImageMemory<K> {
+    fn default() -> Self {
+        Self {
+            entries: FxHashMap::default(),
+            record: 0,
+            touched: 0,
+        }
+    }
+}
+
+impl<K: Clone + Eq + Hash> ImageMemory<K> {
+    const FLOOR: usize = 1024;
+    /// Hosts may key images by quarter-pixel phase. A stream scrolling
+    /// horizontally then cycles through four disjoint sets of keys.
+    const PHASES: usize = 4;
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn begin_record(&mut self) {
+        self.record += 1;
+        self.touched = 0;
+    }
+
+    fn recall(&mut self, key: &K) -> Option<ImageState> {
+        let (seen, state) = self.entries.get_mut(key)?;
+        if *seen != self.record {
+            *seen = self.record;
+            self.touched += 1;
+        }
+        Some(*state)
+    }
+
+    fn learn(&mut self, key: &K, state: ImageState) {
+        let previous = self.entries.insert(key.clone(), (self.record, state));
+        if previous.is_none_or(|(seen, _)| seen != self.record) {
+            self.touched += 1;
+        }
+    }
+
+    /// Bound the memory by the size of the stream. This cannot wait for
+    /// atlas trim, which hosts may skip while they keep preparing.
+    fn end_record(&mut self) {
+        if self.entries.len() > Self::FLOOR.max(Self::PHASES * self.touched) {
+            let record = self.record;
+            self.entries.retain(|_, (seen, _)| *seen == record);
+        }
+    }
 }
 
 /// Cached atlas location and placement for a rasterized glyph.
@@ -304,9 +375,14 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
         glyphs: &[NonVectorGlyph<K>],
         scroll: [f32; 2],
         runs: &mut Vec<RasterRun>,
+        memory: &mut ImageMemory<K>,
     ) -> (Vec<RasterVertex>, Vec<K>, bool) {
         let mut instances = Vec::new();
         let mut keys = Vec::new();
+        memory.begin_record();
+        // The image that triggered a repack. The host may be unable to
+        // produce it a second time.
+        let mut held: Option<(&K, RasterImage)> = None;
         // Only entries predating this stream can be reclaimed. Growth or a
         // single repack discards all of them, even if this stream cannot fit.
         let mut may_repack = !self.glyph_cache.is_empty();
@@ -320,39 +396,62 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
             for nv in glyphs {
                 let key = &nv.placement.key;
                 let (cached, [x, y, w_f, h_f]) = if let Some(&cached) = self.glyph_cache.get(key) {
-                    let Some(rect) = nv.visible_rect(
-                        [cached.atlas_w.into(), cached.atlas_h.into()],
-                        [cached.placement_left, cached.placement_top],
-                        scroll,
-                    ) else {
+                    let size = [cached.atlas_w.into(), cached.atlas_h.into()];
+                    let bearing = [cached.placement_left, cached.placement_top];
+                    let Some(rect) = nv.visible_rect(size, bearing, scroll) else {
+                        // The texture may be replaced before the next lookup.
+                        memory.learn(key, ImageState::Clipped { size, bearing });
                         continue;
                     };
                     (cached, rect)
                 } else {
-                    let image = match host.raster_image(key) {
-                        RasterResult::Image(image) => image,
-                        RasterResult::Empty => continue,
-                        RasterResult::Unavailable => {
-                            unavailable = true;
+                    match memory.recall(key) {
+                        Some(ImageState::Never) => continue,
+                        Some(ImageState::Clipped { size, bearing })
+                            if nv.visible_rect(size, bearing, scroll).is_none() =>
+                        {
                             continue;
                         }
+                        _ => {}
+                    }
+                    let image = match held.take_if(|(held_key, _)| *held_key == key) {
+                        Some((_, image)) => image,
+                        None => match host.raster_image(key) {
+                            RasterResult::Image(image) => image,
+                            RasterResult::Empty => {
+                                memory.learn(key, ImageState::Never);
+                                continue;
+                            }
+                            RasterResult::Unavailable => {
+                                unavailable = true;
+                                continue;
+                            }
+                        },
                     };
                     let [w, h] = image.size;
                     if w == 0 || h == 0 {
+                        memory.learn(key, ImageState::Never);
                         continue;
                     }
+                    if !has_valid_layout(&image) {
+                        unavailable = true;
+                        continue;
+                    }
+                    // The limit is fixed for the device, so preparing again
+                    // cannot help and the stream may replay without it.
+                    if w.max(h) > self.max_size {
+                        log::warn!("Raster glyph {w}x{h} exceeds the atlas size limit");
+                        memory.learn(key, ImageState::Never);
+                        continue;
+                    }
+                    let clipped = ImageState::Clipped {
+                        size: image.size,
+                        bearing: image.bearing,
+                    };
                     // The host can supply unknown coverage. Once we have the
                     // bearings, cull before a clipped image takes atlas space.
                     let Some(rect) = nv.visible_rect(image.size, image.bearing, scroll) else {
-                        continue;
-                    };
-                    if w.max(h) > self.max_size {
-                        log::warn!("Raster glyph {w}x{h} exceeds the atlas size limit");
-                        unavailable = true;
-                        continue;
-                    }
-                    let Some(rgba_data) = to_rgba(&image) else {
-                        unavailable = true;
+                        memory.learn(key, clipped);
                         continue;
                     };
 
@@ -377,6 +476,10 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
                                 if used.len() < self.glyph_cache.len() {
                                     // Already prepared renderers keep the old binding.
                                     self.replace_texture(self.atlas_size);
+                                    // Let clipped occurrences of this key pass
+                                    // without consuming the held pixels.
+                                    memory.learn(key, clipped);
+                                    held = Some((key, image));
                                     continue 'restart;
                                 }
                             }
@@ -399,7 +502,7 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
                             },
                             aspect: wgpu::TextureAspect::All,
                         },
-                        &rgba_data,
+                        &to_rgba(&image),
                         wgpu::TexelCopyBufferLayout {
                             offset: 0,
                             bytes_per_row: Some(w * 4),
@@ -470,6 +573,7 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
             }
 
             self.frame_used.extend(keys.iter().cloned());
+            memory.end_record();
             return (instances, keys, unavailable);
         }
     }
@@ -525,15 +629,16 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
 
 /// CPU-side visibility test for a raster quad. Scroll is added here (the
 /// shader adds the same uniform to the emitted, unscrolled `screen_pos`),
-/// while `clip_bounds` stays in fixed screen coordinates.
+/// while `clip_bounds` stays in fixed screen coordinates. The quad has no
+/// padding, so it must share a positive area with the clip to draw anything.
 fn raster_rect_visible(rect: [f32; 4], scroll: [f32; 2], clip_bounds: [i32; 4]) -> bool {
     let [x, y, width, height] = rect;
-    let x = x + scroll[0];
-    let y = y + scroll[1];
-    !(x + width < clip_bounds[0] as f32
-        || x > clip_bounds[2] as f32
-        || y + height < clip_bounds[1] as f32
-        || y > clip_bounds[3] as f32)
+    // Add in the shader's order so both round alike.
+    let overlaps = |start: f32, size: f32, scroll: f32, low: i32, high: i32| {
+        (start + scroll).max(low as f32) < (start + size + scroll).min(high as f32)
+    };
+    overlaps(x, width, scroll[0], clip_bounds[0], clip_bounds[2])
+        && overlaps(y, height, scroll[1], clip_bounds[1], clip_bounds[3])
 }
 
 fn create_atlas_texture(device: &Device, size: u32) -> wgpu::Texture {
@@ -594,16 +699,29 @@ fn linear_to_srgb(v: u8) -> u8 {
     (srgb * 255.0 + 0.5) as u8
 }
 
-fn to_rgba(image: &RasterImage) -> Option<Vec<u8>> {
-    let [w, h] = image.size;
-    let row_bytes = (w as usize).checked_mul(if image.color { 4 } else { 1 })?;
-    if image.stride < row_bytes {
-        return None;
-    }
+fn row_bytes(image: &RasterImage) -> Option<usize> {
+    (image.size[0] as usize).checked_mul(if image.color { 4 } else { 1 })
+}
+
+/// Whether a nonempty image's pixels cover every row it declares.
+fn has_valid_layout(image: &RasterImage) -> bool {
+    let needed = row_bytes(image)
+        .filter(|&row| row <= image.stride)
+        .and_then(|row| {
+            (image.size[1] as usize - 1)
+                .checked_mul(image.stride)?
+                .checked_add(row)
+        });
+    needed.is_some_and(|needed| needed <= image.pixels.len())
+}
+
+/// Expand an image that passed `has_valid_layout`.
+fn to_rgba(image: &RasterImage) -> Vec<u8> {
+    let row_bytes = row_bytes(image).expect("validated layout");
     let mut data = Vec::new();
-    for row in 0..h as usize {
-        let start = row.checked_mul(image.stride)?;
-        let pixels = image.pixels.get(start..start.checked_add(row_bytes)?)?;
+    for row in 0..image.size[1] as usize {
+        let start = row * image.stride;
+        let pixels = &image.pixels[start..start + row_bytes];
         if image.color {
             data.extend_from_slice(pixels);
         } else {
@@ -613,12 +731,12 @@ fn to_rgba(image: &RasterImage) -> Option<Vec<u8>> {
             }
         }
     }
-    Some(data)
+    data
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{RowPacker, raster_rect_visible};
+    use super::{ImageMemory, ImageState, RowPacker, raster_rect_visible};
 
     #[test]
     fn exact_fit_needs_no_trailing_gutter_and_failed_allocations_consume_nothing() {
@@ -640,7 +758,51 @@ mod tests {
         assert!(raster_rect_visible(rect, [-60.0, -60.0], clip));
         // Pushed out the other side by enough scroll.
         assert!(!raster_rect_visible(rect, [-111.0, -60.0], clip));
-        // Fractional scroll at the exact inclusive edge.
-        assert!(raster_rect_visible(rect, [-110.0, -60.0], clip));
+        // Touching an edge covers nothing. A fraction inside it does.
+        assert!(!raster_rect_visible(rect, [-110.0, -60.0], clip));
+        assert!(raster_rect_visible(rect, [-109.75, -60.0], clip));
+        assert!(!raster_rect_visible(rect, [-50.0, -60.0], clip));
+        assert!(raster_rect_visible(rect, [-50.25, -60.0], clip));
+        // Empty and inverted clips hide everything.
+        assert!(!raster_rect_visible(rect, [0.0, 0.0], [105, 0, 105, 200]));
+        assert!(!raster_rect_visible(rect, [0.0, 0.0], [108, 0, 102, 200]));
+    }
+
+    fn record(memory: &mut ImageMemory<usize>, keys: std::ops::Range<usize>) -> usize {
+        let mut misses = 0;
+        memory.begin_record();
+        for key in keys {
+            if memory.recall(&key).is_none() {
+                misses += 1;
+                memory.learn(&key, ImageState::Never);
+            }
+        }
+        memory.end_record();
+        misses
+    }
+
+    #[test]
+    fn image_memory_covers_a_stream_cycling_through_subpixel_phases() {
+        // One key more per phase than the floor alone would accommodate.
+        let mut memory = ImageMemory::default();
+        let phase = |i: usize| i * 257..(i + 1) * 257;
+        for i in 0..4 {
+            assert_eq!(record(&mut memory, phase(i)), 257);
+        }
+        for i in 0..4 {
+            assert_eq!(record(&mut memory, phase(i)), 0);
+        }
+    }
+
+    #[test]
+    fn image_memory_is_bounded_by_the_stream_without_trim() {
+        let mut memory = ImageMemory::default();
+        for i in 0..100 {
+            record(&mut memory, i * 100..(i + 1) * 100);
+            assert!(memory.entries.len() <= 1024);
+        }
+        // A stream larger than the floor keeps its own entries.
+        assert_eq!(record(&mut memory, 50_000..55_000), 5_000);
+        assert_eq!(record(&mut memory, 50_000..55_000), 0);
     }
 }

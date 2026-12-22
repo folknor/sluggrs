@@ -89,7 +89,11 @@ pub struct RasterImage {
 
 pub enum RasterResult {
     Image(RasterImage),
+    /// The key has no ink. This is definitive until the raster stamp
+    /// changes, as is an image with a zero dimension.
     Empty,
+    /// The image cannot be produced now. The renderer asks again on the
+    /// next prepare and refuses to replay the stream until then.
     Unavailable,
 }
 
