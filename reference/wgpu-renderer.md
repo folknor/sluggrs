@@ -206,7 +206,11 @@ texture. Among fresh layouts the first best score wins, searching smaller
 sizes first. When a same-size replacement would evict other keys, the
 renderer grows the texture if possible so alternating streams can share it.
 A replacement must still beat append after any failed pixel requests.
-Only installing it changes the binding and generation. A partial draw
+The renderer uses remaining staging space to check reloads before
+allocating a texture. As soon as the best possible score can no longer win,
+it abandons the replacement. A reload that spills beyond that space can
+still force an allocation before a later failure. Only installation changes
+the binding and generation. A partial draw
 refuses replay so a later prepare can retry.
 
 A clipped first occurrence can defer pixels until the first visible use.

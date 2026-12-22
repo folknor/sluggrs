@@ -274,6 +274,75 @@ fn upload(queue: &Queue, texture: &wgpu::Texture, (x, y): Slot, image: &RasterIm
     );
 }
 
+struct Replacement<'a, K> {
+    requests: &'a [Request],
+    images: &'a [Image<'a, K>],
+    plan: planner::Plan,
+    append: Score,
+    remaining: usize,
+}
+
+impl<K> Replacement<'_, K> {
+    /// Delay texture allocation until reloads finish or the visible staging
+    /// budget fills. Stream any excess directly to the private texture since
+    /// the host may only be able to supply those pixels once.
+    fn upload<T>(
+        &self,
+        mut fetch: impl FnMut(&K) -> RasterResult,
+        mut create: impl FnMut() -> T,
+        mut upload: impl FnMut(&T, usize, Slot, &RasterImage),
+    ) -> Option<T> {
+        let mut texture = None;
+        let mut write = |i, pos, data: &RasterImage| {
+            upload(texture.get_or_insert_with(&mut create), i, pos, data);
+        };
+        let mut remaining = self.remaining;
+        let mut possible = self.plan.score;
+        let mut pending = Vec::new();
+        for (i, &slot) in self.plan.slots.iter().enumerate() {
+            let Some(pos) = slot else { continue };
+            let image = &self.images[i];
+            if image.pixels.is_some() {
+                continue;
+            }
+            let request = &self.requests[i];
+            match fetch(image.key) {
+                RasterResult::Image(data)
+                    if data.size == request.size
+                        && data.bearing == image.bearing
+                        && data.color == image.color
+                        && has_valid_layout(&data) =>
+                {
+                    let bytes = data.pixels.capacity();
+                    if bytes <= remaining {
+                        remaining -= bytes;
+                        pending.push((i, pos, data));
+                    } else {
+                        write(i, pos, &data);
+                    }
+                }
+                _ => {
+                    possible.uses -= request.uses;
+                    possible.keys -= 1;
+                    possible.resident -= usize::from(request.resident);
+                    if possible <= self.append {
+                        return None;
+                    }
+                }
+            }
+        }
+        for (i, pos, data) in pending {
+            write(i, pos, &data);
+        }
+        for (i, &slot) in self.plan.slots.iter().enumerate() {
+            if let (Some(pos), Some(data)) = (slot, &self.images[i].pixels) {
+                write(i, pos, data);
+            }
+        }
+        texture
+    }
+}
+
 /// Shared raster GPU resources, owned by `TextAtlas`.
 pub(crate) struct RasterState<K> {
     device: Device,
@@ -671,8 +740,17 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
             }
             if let Some(plan) =
                 planner::replacement(self.atlas_size, self.max_size, &requests, score, first)
-                && let Some(placed) =
-                    self.install_plan(queue, host, &requests, &images, score, plan)
+                && let Some(placed) = self.install_plan(
+                    queue,
+                    host,
+                    Replacement {
+                        requests: &requests,
+                        images: &images,
+                        append: score,
+                        plan,
+                        remaining: STAGING_BYTES - staged,
+                    },
+                )
             {
                 return unavailable || placed < requests.len();
             }
@@ -699,52 +777,36 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
         &mut self,
         queue: &Queue,
         host: &mut impl TextHost<ImageKey = K>,
-        requests: &[Request],
-        images: &[Image<'_, K>],
-        append: Score,
-        mut plan: planner::Plan,
+        mut replacement: Replacement<'_, K>,
     ) -> Option<usize> {
+        let plan = &mut replacement.plan;
         // A same-size repack that evicts other streams can make them evict
         // us in turn. Keep the old growth policy in that case. The proposed
         // slots stay valid and the open row gains the extra width.
-        if plan.packer.width == self.atlas_size && append.resident < self.glyph_cache.len() {
+        if plan.packer.width == self.atlas_size
+            && replacement.append.resident < self.glyph_cache.len()
+        {
             let size = (self.atlas_size * 2).min(self.max_size);
             plan.packer.width = size;
             plan.packer.height = size;
         }
-        let texture = create_atlas_texture(&self.device, plan.packer.width);
         let mut cache = HashMap::new();
-        let mut score = Score::default();
-        for ((request, image), slot) in requests.iter().zip(images).zip(plan.slots) {
-            let Some(pos) = slot else { continue };
-            let fetched;
-            let pixels = if let Some(pixels) = &image.pixels {
-                pixels
-            } else {
-                let RasterResult::Image(data) = host.raster_image(image.key) else {
-                    continue;
-                };
-                if data.size != request.size
-                    || data.bearing != image.bearing
-                    || data.color != image.color
-                    || !has_valid_layout(&data)
-                {
-                    continue;
-                }
-                fetched = data;
-                &fetched
-            };
-            upload(queue, &texture, pos, pixels);
-            cache.insert(image.key.clone(), image.cached(request.size, pos));
-            score.include(request);
-        }
-        if score <= append {
-            return None;
-        }
+        let texture = replacement.upload(
+            |key| host.raster_image(key),
+            || create_atlas_texture(&self.device, replacement.plan.packer.width),
+            |target, i, pos, pixels| {
+                upload(queue, target, pos, pixels);
+                let image = &replacement.images[i];
+                cache.insert(
+                    image.key.clone(),
+                    image.cached(replacement.requests[i].size, pos),
+                );
+            },
+        )?;
         self.install_texture(texture);
         self.glyph_cache = cache;
-        self.packer = plan.packer;
-        Some(score.keys)
+        self.packer = replacement.plan.packer;
+        Some(self.glyph_cache.len())
     }
 
     pub fn bind_group(&self) -> &BindGroup {
@@ -905,6 +967,83 @@ fn to_rgba(image: &RasterImage) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::{ImageMemory, ImageState, RowPacker, raster_visible, split_scroll};
+
+    #[test]
+    fn failed_reloads_avoid_texture_allocation_until_the_staging_budget_spills() {
+        use super::{Image, RasterImage, RasterResult, Replacement, Request, Score, planner};
+
+        let pixel = || RasterImage {
+            size: [1, 1],
+            bearing: [0, 0],
+            stride: 1,
+            color: false,
+            pixels: vec![255],
+        };
+        // Two resident keys and one staged trigger. Losing either resident
+        // makes the new layout tie on uses and keys but lose on residency.
+        let keys = [0, 1, 2];
+        let requests = keys.map(|key| Request {
+            size: [1, 1],
+            uses: 1,
+            resident: key != 0,
+        });
+        let images = keys.each_ref().map(|key| Image {
+            key,
+            bearing: [0, 0],
+            color: false,
+            append: None,
+            pixels: (*key == 0).then(pixel),
+        });
+        let mut append = Score::default();
+        append.include(&requests[1]);
+        append.include(&requests[2]);
+        let plan = planner::replacement(3, 6, &requests, append, 0).expect("three slots");
+        let mut replacement = Replacement {
+            requests: &requests,
+            images: &images,
+            plan,
+            append,
+            remaining: 1,
+        };
+        let mut allocations = 0;
+        // First reload fits exactly, second fails. Retrying must cost no
+        // texture until the provider recovers. With zero spare bytes even
+        // the first reload has to be written immediately.
+        for (remaining, ready, expected_allocations) in [
+            (1, false, 0),
+            (1, false, 0),
+            (1, true, 1),
+            (0, false, 2),
+            (0, true, 3),
+        ] {
+            replacement.remaining = remaining;
+            let mut fetched = Vec::new();
+            let mut written = Vec::new();
+            let texture = replacement.upload(
+                |&key| {
+                    fetched.push(key);
+                    if key == 2 && !ready {
+                        RasterResult::Unavailable
+                    } else {
+                        RasterResult::Image(pixel())
+                    }
+                },
+                || allocations += 1,
+                |_, i, _, _| written.push(i),
+            );
+            assert_eq!(fetched, [1, 2]);
+            assert_eq!(allocations, expected_allocations);
+            assert_eq!(texture.is_some(), ready);
+            if ready {
+                written.sort_unstable();
+                assert_eq!(written, [0, 1, 2]);
+            } else if remaining == 0 {
+                assert_eq!(written, [1]);
+            } else {
+                assert!(written.is_empty());
+            }
+        }
+    }
 
     #[test]
     fn exact_fit_needs_no_trailing_gutter_and_failed_allocations_consume_nothing() {
