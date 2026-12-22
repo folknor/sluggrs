@@ -634,6 +634,85 @@ fn raster_growth_chains_copies_before_finish_and_preserves_prepared_bindings() {
 
 #[test]
 #[ignore = "Requires GPU or software renderer (wgpu adapter)"]
+fn raster_replay_uses_copies_submitted_without_a_draw() {
+    let mut gpu = packing_fixture(2048);
+    let mut host = packing_host(&[[700, 700]; 2]);
+    host.one_shot_images = true;
+    record_packing(&mut gpu, &mut host, &[mask(0)]);
+    gpu.finish();
+
+    // The growth frame submits just its finish encoder. Its copied
+    // pixels are first sampled by a later frame, after trim and replay.
+    record_packing(&mut gpu, &mut host, &[mask(0), mask(1)]);
+    gpu.finish();
+    gpu.atlas.begin_frame();
+    gpu.renderer
+        .replay(&mut gpu.atlas, &gpu.viewport)
+        .expect("submitted copies survive a skipped draw");
+    assert_packing_pixels(&render_frame(&mut gpu), &[0, 1].map(packing_alpha));
+    assert_eq!(host.image_requests, [0, 1]);
+}
+
+#[test]
+#[ignore = "Requires GPU or software renderer (wgpu adapter)"]
+fn raster_stamp_change_before_finish_preserves_pending_copies() {
+    let mut gpu = packing_fixture(2048);
+    let mut host = packing_host(&[[700, 700]; 2]);
+    host.one_shot_images = true;
+    record_packing(&mut gpu, &mut host, &[mask(0)]);
+    gpu.finish();
+
+    // Growth queues the old key 0 for copying into the second texture.
+    // Retire both textures before that copy is encoded. The new provider
+    // uses the same key with different pixels in the third texture.
+    record_packing(&mut gpu, &mut host, &[mask(0), mask(1)]);
+    gpu.atlas.set_raster_stamp(Some(RasterStamp {
+        namespace: 1,
+        generation: 1,
+    }));
+    let mut fresh = packing_host(&[[700, 700]]);
+    fresh.solid_masks.insert(0, ([700, 700], 220));
+    let mut current = TextRenderer::new(&mut gpu.atlas, &gpu.device, Default::default(), None);
+    current
+        .record_with_depth(
+            &gpu.queue,
+            &mut fresh,
+            &mut gpu.atlas,
+            &gpu.viewport,
+            [packing_area(&mask(0), 2)],
+            |_| 0.5,
+        )
+        .expect("record after stamp change");
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    gpu.atlas.finish_frame(
+        &gpu.device,
+        &gpu.queue,
+        &mut encoder,
+        [&mut gpu.renderer, &mut current],
+    );
+    let pixels = common::render_bgra(&gpu.device, &gpu.queue, encoder, [800, 800], 1, |pass| {
+        for renderer in [&gpu.renderer, &current] {
+            renderer
+                .render(&gpu.atlas, &gpu.viewport, pass)
+                .expect("render both providers");
+        }
+    });
+    gpu.atlas.trim();
+    assert_packing_pixels(&pixels, &[packing_alpha(0), packing_alpha(1), 220]);
+    assert_eq!(host.image_requests, [0, 1]);
+    assert_eq!(fresh.image_requests, [0]);
+
+    gpu.atlas.begin_frame();
+    assert!(gpu.renderer.replay(&mut gpu.atlas, &gpu.viewport).is_err());
+    gpu.renderer = current;
+    gpu.renderer
+        .replay(&mut gpu.atlas, &gpu.viewport)
+        .expect("only the new provider can replay");
+    assert_packing_pixels(&render_frame(&mut gpu), &[0, 0, 220]);
+}
+
+#[test]
+#[ignore = "Requires GPU or software renderer (wgpu adapter)"]
 fn raster_prepare_copies_one_shot_pixels_on_repack_and_growth() {
     // The resident starts at x=501. The new 600px image cannot fit on
     // either side without relocating it in a fixed 1024px texture.
@@ -731,6 +810,35 @@ fn raster_packing_reuses_spare_slots_at_the_size_limit() {
             &keys.map(packing_alpha).collect::<Vec<_>>(),
         );
         assert_eq!(host.image_requests.len(), requests);
+    }
+}
+
+#[test]
+#[ignore = "Requires GPU or software renderer (wgpu adapter)"]
+fn raster_unused_spare_expires_on_the_next_repack() {
+    // Each wide image forces a repack. Only the narrow key 0 fits the
+    // remaining space, so it has no competition for the spare slot.
+    for use_spare in [false, true] {
+        let mut gpu = packing_fixture(1024);
+        let mut host = packing_host(&[[300, 700], [700, 700], [700, 700], [700, 700]]);
+        record_packing(&mut gpu, &mut host, &[mask(0), mask(1)]);
+        gpu.finish();
+        record_packing(&mut gpu, &mut host, &[mask(2)]);
+        gpu.finish();
+        if use_spare {
+            record_packing(&mut gpu, &mut host, &[mask(0)]);
+            assert_packing_pixels(&render_frame(&mut gpu), &[packing_alpha(0)]);
+        }
+        assert_eq!(host.image_requests, [0, 1, 2]);
+        record_packing(&mut gpu, &mut host, &[mask(3)]);
+        gpu.finish();
+        record_packing(&mut gpu, &mut host, &[mask(0)]);
+        assert_packing_pixels(&render_frame(&mut gpu), &[packing_alpha(0)]);
+        if use_spare {
+            assert_eq!(host.image_requests, [0, 1, 2, 3]);
+        } else {
+            assert_eq!(host.image_requests, [0, 1, 2, 3, 0]);
+        }
     }
 }
 

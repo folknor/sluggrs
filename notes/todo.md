@@ -4,8 +4,10 @@
 
 - [ ] **Unenforced encoder contract** - dropping preparation commands
   can lose a blurred shadow or leave copied bitmap slots uninitialized
-  on later cache hits. Cover a skipped draw followed by replay, with
-  prepare and draw on separate encoders submitted in atlas order.
+  on later cache hits. Submission remains the host's responsibility.
+- [x] **Encoder regression coverage** - GPU pixels and replay checked
+  after a submitted prepare with no draw and across a provider stamp
+  change before finish. Unused spare images expire at the next repack.
   See [bitmap placement and replay](../reference/wgpu-renderer.md#bitmap-placement-and-replay).
 
 ## Decorations (outline, shadow, ring, blur)
@@ -42,10 +44,9 @@ depth and narrow-border trade-offs and the required mask submission order.
 - [x] **Reuse spare slots at the size limit** - ten masks competing for
   nine slots went from 55 to 15 requests over 11 measured switches.
   See [raster measurements](../reference/performance.md#raster-texture-copies-and-spare-slots-2026-12-22).
-- [ ] **Measure the cost of retaining spare images** - repeat the shared
-  workloads with cheap providers, many small glyphs and streams that
-  never return. Measure through queue completion. Check that unused
-  spare images expire at the next repack.
+- [ ] **Measure the cost of retaining spare images** - compare retention on
+  and off with the new `raster-pressure` returning and disjoint streams
+  at 32, 96 and 600 px. Check queue completion and spare image expiry.
 - [Parked] Bitmap edges under a scaled `Resolution` (the demos' zoom) are cut
   at the quad, so a 1/256 px scroll step across a whole pixel can add or
   remove a visible edge pixel. Fixing it means computing filter support in
@@ -85,7 +86,7 @@ dominated by compositor/surface, not text math.
   `filtered_coverage` evaluates the center and four offset samples.
   At 8 ppem and below the center has zero weight. Check generated code
   and benchmark skipping that evaluation before exploring analytical AA.
-  Verify output across both blend thresholds.
+  The gpu bench now covers 6, 8, 8.25, 15.75 and 16 ppem. Verify pixels.
 
 - [x] Audited the WGSL curve loops. Each fill ray reads one packed
   reference, then three words of control points only after the range tests.
