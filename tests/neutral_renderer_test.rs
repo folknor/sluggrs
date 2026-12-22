@@ -649,3 +649,54 @@ fn ring_preserves_subpixel_stem_coverage() {
         }
     }
 }
+
+#[test]
+#[ignore = "Requires GPU or software renderer (wgpu adapter)"]
+fn full_width_shadow_matches_untiled_control_at_seam() {
+    let draw = |limit| {
+        let mut gpu = Fixture::with_limit(limit);
+        gpu.viewport.update(
+            &gpu.queue,
+            Resolution {
+                width: 2048,
+                height: 64,
+            },
+        );
+        let mut host = Host {
+            ready: true,
+            ..Default::default()
+        };
+        gpu.atlas.begin_frame();
+        // The outer glyphs force a full-width mask. The middle one crosses
+        // the tile boundary at x=1024. The shadow extends below the fill.
+        gpu.record(
+            &mut host,
+            [TextArea {
+                bounds: TextBounds {
+                    left: 0,
+                    top: 0,
+                    right: 2048,
+                    bottom: 64,
+                },
+                decorations: &[TextDecoration::blurred_shadow(
+                    Color::rgb(255, 0, 0),
+                    0.25,
+                    12.5,
+                    2.0,
+                )],
+                ..area(&[seed('H', 0), seed('H', 34), seed('H', 68)], None, 0.0)
+            }],
+            |_| 0.5,
+        );
+        render_frame(&mut gpu)
+    };
+    let control = draw(4096);
+    let tiled = draw(2048);
+    assert!(control[40 * 2048 + 1024][3] > 32, "shadow must cross seam");
+    for (i, (a, b)) in control.iter().zip(tiled).enumerate() {
+        assert!(
+            a[3].abs_diff(b[3]) <= 2,
+            "alpha at pixel {i}: {a:?} vs {b:?}"
+        );
+    }
+}

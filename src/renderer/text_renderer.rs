@@ -474,6 +474,7 @@ pub struct TextRenderer<T = (), K = ()> {
     /// depends on the whole area mask, so an ordinary glyph-cache hit does
     /// not establish that a previous one is still valid.
     blur_jobs: Vec<crate::renderer::blur::BlurJob>,
+    max_texture_dimension: u32,
     multisample: MultisampleState,
     depth_stencil: Option<DepthStencilState>,
     draws: Vec<OrderedDraw>,
@@ -550,6 +551,7 @@ impl<T, K: Clone + Eq + Hash> TextRenderer<T, K> {
             blur: None,
             shadow_pipeline: None,
             blur_jobs: Vec::new(),
+            max_texture_dimension: device.limits().max_texture_dimension_2d,
             multisample,
             depth_stencil,
             draws: Vec::new(),
@@ -669,8 +671,17 @@ impl<T, K: Clone + Eq + Hash> TextRenderer<T, K> {
 
         for area in text_areas {
             let decorations = area.physical_decorations()?;
-            let extents = DecorationExtents::of(&decorations, DECORATION_AA);
             let bounds = clipped_bounds(area.bounds, resolution);
+            let extent = bounds[2]
+                .saturating_sub(bounds[0])
+                .max(bounds[3].saturating_sub(bounds[1]))
+                .max(0) as u32;
+            for d in decorations.iter().filter(|d| d.is_filtered()) {
+                let support = crate::renderer::types::blur_support(d.blur) as u32;
+                crate::renderer::blur::tile_span(self.max_texture_dimension, support, extent)
+                    .ok_or(crate::renderer::DecorationError::BlurTooLarge)?;
+            }
+            let extents = DecorationExtents::of(&decorations, DECORATION_AA);
             let origin = [area.left, area.top];
             let slot = area.identity.map(|identity| {
                 let occurrence = occurrences.entry(identity.source_id).or_default();
@@ -1024,19 +1035,21 @@ impl<T, K: Clone + Eq + Hash> TextRenderer<T, K> {
                             // Queued rather than encoded here: the atlas
                             // storage buffer is not flushed until after this
                             // pass, and the mask reads glyph data out of it.
-                            self.draws.push(OrderedDraw {
-                                stream: DrawStream::Shadow,
-                                range: self.pending_blurs.len() as u32
-                                    ..self.pending_blurs.len() as u32 + 1,
-                                mode: DrawMode::Underlay,
-                                uniform_offset: 0,
-                            });
-                            self.pending_blurs.push(PendingBlur {
-                                instances: border_start..border_end,
-                                geometry,
-                                color: atlas.paint(decoration.color),
-                                depth,
-                            });
+                            for geometry in geometry.tiles(self.max_texture_dimension) {
+                                self.draws.push(OrderedDraw {
+                                    stream: DrawStream::Shadow,
+                                    range: self.pending_blurs.len() as u32
+                                        ..self.pending_blurs.len() as u32 + 1,
+                                    mode: DrawMode::Underlay,
+                                    uniform_offset: 0,
+                                });
+                                self.pending_blurs.push(PendingBlur {
+                                    instances: border_start..border_end,
+                                    geometry,
+                                    color: atlas.paint(decoration.color),
+                                    depth,
+                                });
+                            }
                         }
                     } else {
                         let uniform_offset = border_uniforms.len() as u32;

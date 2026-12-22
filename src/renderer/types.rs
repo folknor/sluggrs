@@ -65,7 +65,7 @@ pub const BLUR_SUPPORT_SIGMAS: f32 = 4.0;
 /// This is a resource bound, not a style choice. Support is `4 * sigma` on
 /// every side, the mask texture is the shadow's rect grown by it, and the
 /// fragment loops `2 * support + 1` times per pixel in each of two passes.
-/// Sigma 64 already means a 512px border on every side and a 513-tap kernel;
+/// Sigma 64 already means a 256px border on every side and a 513-tap kernel;
 /// an unbounded value produces a texture past `max_texture_dimension_2d` and
 /// a loop long enough to trip the GPU watchdog. Three such textures are built
 /// per job, every frame, with no pooling.
@@ -120,9 +120,8 @@ pub enum DecorationError {
     /// A filtered decoration's mask is rendered from the undilated glyph, so a
     /// spread on it would be silently dropped. Reject rather than mis-render.
     BlurWithSpread,
-    /// Sigma past [`MAX_BLUR_SIGMA`] in physical pixels. Support scales with
-    /// it in both texture size and per-fragment tap count, so an unbounded
-    /// value is a resource hazard rather than a slow frame.
+    /// Sigma exceeds [`MAX_BLUR_SIGMA`] in physical pixels or the device
+    /// cannot fit the clipped area within four padded tiles per axis.
     BlurTooLarge,
 }
 
@@ -138,7 +137,7 @@ impl std::fmt::Display for DecorationError {
             Self::BlurWithSpread => {
                 write!(f, "a blurred decoration cannot also carry a spread")
             }
-            Self::BlurTooLarge => write!(f, "blur sigma exceeds {MAX_BLUR_SIGMA} physical pixels"),
+            Self::BlurTooLarge => write!(f, "blur sigma exceeds the renderer or device limit"),
         }
     }
 }

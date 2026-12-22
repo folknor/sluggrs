@@ -25,7 +25,7 @@
 //! equivalent serial - because a second `prepare` before submit would
 //! otherwise encode writes into storage an earlier encoded pass still reads.
 //! That accounting is deliberately not attempted here: correctness first,
-//! and the allocation cost is bounded by the number of blurred decorations.
+//! and each depth partition needs its own textures for each visible tile.
 
 use wgpu::util::DeviceExt;
 use wgpu::{
@@ -323,6 +323,18 @@ pub(crate) struct BlurGeometry {
     pub sigma: f32,
 }
 
+/// Maximum composite span of a tile including room for the kernel and
+/// bilinear sampling across the join. A small device limit near the kernel
+/// diameter could otherwise require a full mask per destination pixel.
+/// Bound that amplification to four tiles per axis of the clipped area.
+pub(crate) fn tile_span(limit: u32, support: u32, extent: u32) -> Option<u32> {
+    if extent.saturating_add(2 * support) <= limit {
+        return Some(extent);
+    }
+    let span = limit.checked_sub(2 * (support + 1))?;
+    (span >= extent.div_ceil(4)).then_some(span)
+}
+
 impl BlurGeometry {
     /// Compute a job's rectangles, or `None` when nothing would be visible.
     ///
@@ -355,23 +367,58 @@ impl BlurGeometry {
         }
         // Pull back by the offset to reach the unshifted glyphs, then grow by
         // support so every contributor through the kernel is inside.
-        let source = [
-            dest[0] - offset[0] - support,
-            dest[1] - offset[1] - support,
-            dest[2] - offset[0] + support,
-            dest[3] - offset[1] + support,
-        ];
+        let width = dest[2] - dest[0];
+        let height = dest[3] - dest[1];
         Some(Self {
-            dest: [dest[0], dest[1], dest[2] - dest[0], dest[3] - dest[1]],
+            dest: [dest[0], dest[1], width, height],
             source: [
-                source[0],
-                source[1],
-                source[2] - source[0],
-                source[3] - source[1],
+                dest[0] - offset[0] - support,
+                dest[1] - offset[1] - support,
+                width + 2.0 * support,
+                height + 2.0 * support,
             ],
             offset,
             support,
             sigma,
+        })
+    }
+
+    /// Split only the composite rectangle. Each tile gets its own full kernel
+    /// margin and one extra texel at internal edges for bilinear sampling.
+    /// Integer steps keep the mask samples on the original grid even when
+    /// the glyph or the shadow offset is fractional.
+    pub fn tiles(self, limit: u32) -> impl Iterator<Item = Self> {
+        let axis = |extent: f32| {
+            let pixels = extent.ceil() as u32;
+            let step = tile_span(limit, self.support as u32, pixels)
+                .expect("blur fits within the validated clip");
+            let count = pixels.div_ceil(step);
+            // Balance the tiles so a small excess does not produce a sliver.
+            let stride = pixels.div_ceil(count);
+            (0..count).map(move |i| {
+                let start = (i * stride) as f32;
+                let length = (extent - start).min(stride as f32);
+                let before = u8::from(i > 0) as f32;
+                let after = u8::from(i + 1 < count) as f32;
+                (start, length, before, after)
+            })
+        };
+        let columns = axis(self.dest[2]);
+        let rows = axis(self.dest[3]);
+        rows.flat_map(move |(y, h, top, bottom)| {
+            columns.clone().map(move |(x, w, left, right)| {
+                let padding = 2.0 * self.support;
+                Self {
+                    dest: [self.dest[0] + x, self.dest[1] + y, w, h],
+                    source: [
+                        self.source[0] + x - left,
+                        self.source[1] + y - top,
+                        w + padding + left + right,
+                        h + padding + top + bottom,
+                    ],
+                    ..self
+                }
+            })
         })
     }
 
@@ -550,6 +597,42 @@ pub(crate) fn finish_job(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_large_kernel_cannot_force_a_mask_per_pixel() {
+        assert_eq!(tile_span(515, 256, 515), None);
+        assert_eq!(tile_span(515, 256, 3), Some(3));
+        assert_eq!(tile_span(512, 191, 512), Some(128));
+        assert_eq!(tile_span(512, 192, 512), None);
+        assert_eq!(tile_span(1024, 256, 1024), Some(510));
+    }
+
+    #[test]
+    fn tiles_preserve_the_sampling_grid_and_partition_both_axes() {
+        let geometry = BlurGeometry::new(
+            [0.0, 0.0, 2048.0, 2048.0],
+            [0.25, 0.5, 2048.0, 2048.0],
+            [1.5, -0.75],
+            2.0,
+            8.0,
+        )
+        .expect("visible");
+        assert_eq!(geometry.tiles(2064).collect::<Vec<_>>(), [geometry]);
+        let tiles: Vec<_> = geometry.tiles(2048).collect();
+        assert_eq!(tiles.len(), 4);
+        assert_eq!(tiles[0].dest, [0.25, 0.5, 1024.0, 1024.0]);
+        assert_eq!(tiles[3].dest, [1024.25, 1024.5, 1023.75, 1023.5]);
+        for tile in tiles {
+            let (w, h) = tile.source_size();
+            assert!(w <= 2048 && h <= 2048);
+            for axis in 0..2 {
+                assert_eq!((tile.source[axis] - geometry.source[axis]).fract(), 0.0);
+                let inset = tile.dest[axis] - tile.offset[axis] - tile.source[axis];
+                assert!(inset >= tile.support);
+                assert!(tile.source[axis + 2] - inset - tile.dest[axis + 2] >= tile.support);
+            }
+        }
+    }
 
     /// The shadow is clipped; the source mask is not. A glyph outside the
     /// clip still throws light into it through the kernel, so the source
