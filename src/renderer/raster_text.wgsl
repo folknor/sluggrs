@@ -78,6 +78,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let base = floor(sample);
     let weight = sample - base;
     let p = vec2<i32>(base);
+    // Without fractional scroll or scaling, no pixel needs its neighbors.
+    if all(weight == vec2<f32>(0.0)) {
+        return texel(p, in.size, in.atlas_origin) * in.color;
+    }
     let top = mix(
         texel(p, in.size, in.atlas_origin),
         texel(p + vec2<i32>(1, 0), in.size, in.atlas_origin),

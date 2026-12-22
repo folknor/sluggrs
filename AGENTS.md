@@ -87,7 +87,8 @@ brokkr history                                # browse command history
 
 Benches are Lua script benches (`brokkr man bench`, `brokkr man bench-config`),
 declared as `[bench.NAME]` tables in `brokkr.toml`: `render` (examples/hotpath.rs),
-`email`, `email2`, `shared-buffer`, `atlas-repopulate` and `gpu` (example target `gpu_bench`). They all
+`email`, `email2`, `shared-buffer`, `atlas-repopulate`, `gpu` (example target `gpu_bench`)
+and `bitmap` (raster fallback shader, example target `bitmap_bench`). They all
 share `bench/example.lua`: it runs the example once as the measured call,
 marked for hotpath capture, and parses its `key=value` stderr lines (via
 `bench/lib/kv.lua`) into `record.kv`. Every example must print `elapsed_ms`,

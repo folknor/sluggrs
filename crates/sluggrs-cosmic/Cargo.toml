@@ -51,6 +51,10 @@ name = "gpu_bench"
 path = "examples/gpu_bench.rs"
 
 [[example]]
+name = "bitmap_bench"
+path = "examples/bitmap_bench.rs"
+
+[[example]]
 name = "email_bench"
 path = "examples/email_bench.rs"
 
