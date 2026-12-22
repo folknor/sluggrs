@@ -169,6 +169,7 @@ struct CachedGlyph {
     placement_left: i32,
     placement_top: i32,
     is_color: bool,
+    carried: bool,
 }
 
 mod planner;
@@ -267,6 +268,7 @@ impl<K> Image<'_, K> {
             placement_left: self.bearing[0],
             placement_top: self.bearing[1],
             is_color: self.color,
+            carried: false,
         }
     }
 }
@@ -578,7 +580,7 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
         // area boundaries, vector interleaving, tint and depth unchanged.
         for nv in glyphs {
             let key = &nv.placement.key;
-            let Some(&cached) = self.glyph_cache.get(key) else {
+            let Some(cached) = self.glyph_cache.get_mut(key) else {
                 continue;
             };
             let size = [cached.atlas_w.into(), cached.atlas_h.into()];
@@ -587,6 +589,9 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
                 memory.learn(key, ImageState::Clipped { size, bearing });
                 continue;
             };
+            if cached.carried {
+                cached.carried = false;
+            }
             let color = if cached.is_color {
                 // Color emoji: vertex color is alpha-only tint
                 let a = nv.color[3];
@@ -919,6 +924,12 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
             }
             self.glyph_cache.extend(cache);
         } else {
+            // At the size limit, two alternating streams may just exceed
+            // capacity. Spend at most one extra copy per visible key on
+            // spare slots. An unused image gets only one such reprieve.
+            if self.atlas_size == self.max_size && placed == replacement.images.len() {
+                self.fill_spare_slots(&mut replacement.plan.packer, &mut cache, &mut regions);
+            }
             self.glyph_cache = cache;
         }
         if !regions.is_empty() {
@@ -931,6 +942,34 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
         self.install_texture(texture);
         self.packer = replacement.plan.packer;
         Some(placed)
+    }
+
+    fn fill_spare_slots(
+        &self,
+        packer: &mut RowPacker,
+        cache: &mut HashMap<K, CachedGlyph>,
+        regions: &mut Vec<(Slot, Slot, [u32; 2])>,
+    ) {
+        let mut spare: Vec<_> = self
+            .glyph_cache
+            .iter()
+            .filter(|(key, glyph)| !glyph.carried && !cache.contains_key(*key))
+            .collect();
+        spare.sort_unstable_by_key(|(_, glyph)| (glyph.atlas_y, glyph.atlas_x));
+        let limit = cache.len() * 2;
+        for (key, &glyph) in spare {
+            let mut glyph = glyph;
+            let size = [glyph.atlas_w.into(), glyph.atlas_h.into()];
+            if let Some(pos) = packer.allocate(size[0], size[1]) {
+                regions.push(((glyph.atlas_x, glyph.atlas_y), pos, size));
+                (glyph.atlas_x, glyph.atlas_y) = pos;
+                glyph.carried = true;
+                cache.insert(key.clone(), glyph);
+                if cache.len() == limit {
+                    break;
+                }
+            }
+        }
     }
 
     // Record order matters for A -> B -> C, even if renderers finish in

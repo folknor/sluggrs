@@ -30,9 +30,10 @@ depth and narrow-border trade-offs and the required mask submission order.
   framebuffer space, which needs the host's actual transform.
 - [ ] **Renderers can evict each other at the size limit** - when the
   bitmaps of two renderers sharing an atlas fit separately but not together,
-  each prepare repacks and discards the other's. The output is right, but
-  every frame allocates a full-size texture and rasterizes again. Needs
-  multiple atlas pages.
+  each switch can still allocate a full-size texture. Spare slots keep
+  four of five images across switches in the ten-mask benchmark. Avoiding
+  the remaining replacement would require more capacity, such as multiple
+  atlas pages.
 
 ## CPU - Cold path
 

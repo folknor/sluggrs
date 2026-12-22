@@ -132,8 +132,9 @@ For each atlas using the explicit frame API:
    original descriptor: the old span stays intact within the layout
    revision, and the host keeps the allocation it references alive.
 5. `seal`, upload per the allocation rules.
-6. Each renderer encodes its pending blur masks (they read the uploaded
-   atlas).
+6. Encode pending raster copies in record order and each renderer's blur
+   masks (they read the uploaded atlas). Submit in atlas order before
+   dependent draws. Later frames can reuse copies even if a draw is skipped.
 7. Draw, then trim the sealed epoch before beginning the next frame. Replay
    retries overflowed keys for pressure accounting and then requires a fresh
    prepare. Unavailable faces or raster images also require a fresh prepare.

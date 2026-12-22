@@ -214,6 +214,12 @@ When the expanded allocator can fit every visible key, it retains all
 existing slots, including images used only by other renderers. Otherwise
 the winning layout can relocate or evict keys.
 
+When repacking at the device limit, a complete visible layout can use
+spare slots to keep other streams' images. The renderer tries old slots
+in top-to-bottom, left-to-right order and copies at most one extra image
+per visible key. An image kept this way must be drawn again to qualify
+for another spare slot. Partial layouts reserve all space for visible work.
+
 The renderer copies retained rectangles directly between textures, including
 images already uploaded into unused append slots. Copying only occupied
 rectangles keeps fresh uploads intact. A chain of replacements retains both

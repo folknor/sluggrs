@@ -685,6 +685,29 @@ fn raster_packing_grows_to_accommodate_alternating_streams() {
 
 #[test]
 #[ignore = "Requires GPU or software renderer (wgpu adapter)"]
+fn raster_packing_reuses_spare_slots_at_the_size_limit() {
+    let mut gpu = packing_fixture(2048);
+    let mut host = packing_host(&[[600, 600]; 10]);
+    // Nine slots. After seeding both streams only one image per switch
+    // should need a new upload, with four coming from spare slots.
+    for (start, requests) in [(0, 5), (5, 5), (0, 1), (5, 1), (0, 1)] {
+        let keys = start..start + 5;
+        host.image_requests.clear();
+        record_packing(
+            &mut gpu,
+            &mut host,
+            &keys.clone().map(mask).collect::<Vec<_>>(),
+        );
+        assert_packing_pixels(
+            &render_frame(&mut gpu),
+            &keys.map(packing_alpha).collect::<Vec<_>>(),
+        );
+        assert_eq!(host.image_requests.len(), requests);
+    }
+}
+
+#[test]
+#[ignore = "Requires GPU or software renderer (wgpu adapter)"]
 fn raster_packing_draws_all_feasible_streams_with_one_shot_images() {
     for (limit, sizes) in [
         (2048, &[[900, 100], [1200, 700], [800, 1500]][..]),
