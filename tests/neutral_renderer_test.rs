@@ -28,6 +28,8 @@ struct Host {
     ready: bool,
     empty_image: Option<usize>,
     one_shot_image: Option<usize>,
+    /// One opaque mask pixel with a chosen allocation capacity in bytes.
+    mask_capacities: HashMap<usize, usize>,
     /// Premultiplied RGBA8 images with no bearings, by key.
     images: HashMap<usize, ([u32; 2], Vec<[u8; 4]>)>,
     walks: usize,
@@ -99,6 +101,17 @@ impl TextHost for Host {
         }
         if self.empty_image == Some(*key) {
             return RasterResult::Empty;
+        }
+        if let Some(&capacity) = self.mask_capacities.get(key) {
+            let mut pixels = Vec::with_capacity(capacity);
+            pixels.push(255);
+            return RasterResult::Image(RasterImage {
+                size: [1, 1],
+                bearing: [0, 0],
+                stride: 1,
+                color: false,
+                pixels,
+            });
         }
         if let Some((size, pixels)) = self.images.get(key) {
             return RasterResult::Image(RasterImage {
@@ -591,6 +604,125 @@ fn clipped_first_use_preserves_visible_bitmap_packing_order() {
         .replay(&mut gpu.atlas, &gpu.viewport)
         .expect("all three visible bitmaps fit");
     assert!(render_frame(&mut gpu) == pixels);
+}
+
+const DEFERRED_LIMIT: usize = 16 * 1024 * 1024;
+
+#[test]
+#[ignore = "Requires GPU or software renderer (wgpu adapter)"]
+fn deferred_bitmaps_charge_capacity_and_release_it_at_first_visible_use() {
+    let mut gpu = Fixture::with_limit(1024);
+    let mut host = Host {
+        ready: true,
+        mask_capacities: HashMap::from([(1, DEFERRED_LIMIT - 1), (2, 1), (3, 1), (4, 1)]),
+        ..Default::default()
+    };
+    gpu.atlas.set_raster_stamp(Some(RasterStamp {
+        namespace: 1,
+        generation: 0,
+    }));
+    // Key 2 fills the budget exactly. Key 3 exceeds it by one byte and
+    // must be requested again. Drawing 2 frees a byte for key 4.
+    gpu.atlas.begin_frame();
+    gpu.record(
+        &mut host,
+        [
+            area(&[mask(1), mask(2), mask(3)], None, 800.0),
+            area(&[mask(2)], None, 20.0),
+            area(&[mask(4)], None, 800.0),
+            area(&[mask(3)], None, 30.0),
+            area(&[mask(1)], None, 10.0),
+            area(&[mask(4)], None, 40.0),
+        ],
+        |_| 0.5,
+    );
+    assert_eq!(host.image_requests, [1, 2, 3, 4, 3]);
+    let pixels = render_frame(&mut gpu);
+    for x in [10, 20, 30, 40] {
+        assert_eq!(pixels[30 * 800 + x], [0, 0, 255, 255]);
+    }
+}
+
+#[test]
+#[ignore = "Requires GPU or software renderer (wgpu adapter)"]
+fn oversized_deferred_bitmap_is_kept_alone_and_unavailable_fallback_blocks_replay() {
+    let mut gpu = Fixture::with_limit(1024);
+    let mut host = Host {
+        ready: true,
+        mask_capacities: HashMap::from([(1, DEFERRED_LIMIT + 1), (2, 1)]),
+        one_shot_image: Some(2),
+        ..Default::default()
+    };
+    gpu.atlas.set_raster_stamp(Some(RasterStamp {
+        namespace: 1,
+        generation: 0,
+    }));
+    gpu.atlas.begin_frame();
+    gpu.record(
+        &mut host,
+        [
+            area(&[mask(1), mask(2)], None, 800.0),
+            area(&[mask(1)], None, 10.0),
+            area(&[mask(2)], None, 20.0),
+        ],
+        |_| 0.5,
+    );
+    assert_eq!(host.image_requests, [1, 2, 2]);
+    let pixels = render_frame(&mut gpu);
+    assert_eq!(pixels[30 * 800 + 10], [0, 0, 255, 255]);
+    assert_eq!(pixels[30 * 800 + 20][3], 0);
+
+    gpu.atlas.begin_frame();
+    assert!(gpu.renderer.replay(&mut gpu.atlas, &gpu.viewport).is_err());
+    host.one_shot_image = None;
+    gpu.record(
+        &mut host,
+        [area(&[mask(1)], None, 10.0), area(&[mask(2)], None, 20.0)],
+        |_| 0.5,
+    );
+    assert_eq!(host.image_requests, [1, 2, 2, 2]);
+    assert_eq!(render_frame(&mut gpu)[30 * 800 + 20], [0, 0, 255, 255]);
+}
+
+#[test]
+#[ignore = "Requires GPU or software renderer (wgpu adapter)"]
+fn repack_keeps_its_trigger_alongside_a_full_deferred_budget() {
+    let mut gpu = Fixture::with_limit(1024);
+    let mut host = Host {
+        ready: true,
+        mask_capacities: HashMap::from([(1, DEFERRED_LIMIT)]),
+        one_shot_image: Some(2),
+        ..Default::default()
+    };
+    gpu.atlas.set_raster_stamp(Some(RasterStamp {
+        namespace: 1,
+        generation: 0,
+    }));
+    // Leave a stale 700x700 slot. Key 2 needs a fresh texture while key 1
+    // is still waiting for its visible placement.
+    gpu.atlas.begin_frame();
+    gpu.record(&mut host, [area(&[mask(0)], None, 10.0)], |_| 0.5);
+    gpu.finish();
+    gpu.atlas.begin_frame();
+    gpu.record(
+        &mut host,
+        [
+            area(&[mask(1)], None, 800.0),
+            area(&[mask(2)], None, 10.0),
+            area(&[mask(1)], None, 750.0),
+        ],
+        |_| 0.5,
+    );
+    assert_eq!(host.image_requests, [0, 1, 2]);
+    let pixels = render_frame(&mut gpu);
+    assert_eq!(pixels[30 * 800 + 10], [0, 0, 255, 255]);
+    assert_eq!(pixels[30 * 800 + 750], [0, 0, 255, 255]);
+
+    gpu.atlas.begin_frame();
+    gpu.renderer
+        .replay(&mut gpu.atlas, &gpu.viewport)
+        .expect("both images survived repacking");
+    gpu.finish();
 }
 
 #[test]

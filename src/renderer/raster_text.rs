@@ -68,6 +68,20 @@ pub(crate) struct RasterRun {
     pub range: std::ops::Range<u32>,
 }
 
+/// Link each placement to the next one with the same image key. The
+/// stream length terminates each chain. Only the links survive this pass,
+/// so a stream of distinct keys needs no per-key vector allocations.
+fn next_occurrences<K: Eq + Hash>(glyphs: &[NonVectorGlyph<K>]) -> Vec<usize> {
+    let mut heads = FxHashMap::default();
+    let mut next = vec![glyphs.len(); glyphs.len()];
+    for (i, glyph) in glyphs.iter().enumerate().rev() {
+        if let Some(later) = heads.insert(&glyph.placement.key, i) {
+            next[i] = later;
+        }
+    }
+    next
+}
+
 /// What a renderer knows about an image without having it in the atlas.
 #[derive(Copy, Clone, Debug, PartialEq)]
 enum ImageState {
@@ -149,6 +163,9 @@ struct CachedGlyph {
     placement_top: i32,
     is_color: bool,
 }
+
+#[cfg(test)]
+mod packing_tests;
 
 /// Simple row-packing atlas allocator.
 struct RowPacker {
@@ -383,7 +400,7 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
             keys.clear();
             let mut unavailable = false;
 
-            for nv in glyphs {
+            for (i, nv) in glyphs.iter().enumerate() {
                 let key = &nv.placement.key;
                 let (cached, placement) = if let Some(&cached) = self.glyph_cache.get(key) {
                     let size = [cached.atlas_w.into(), cached.atlas_h.into()];
@@ -450,23 +467,18 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
                         {
                             continue;
                         }
-                        let by_key = occurrences.get_or_insert_with(|| {
-                            let mut index = FxHashMap::default();
-                            for glyph in glyphs {
-                                index
-                                    .entry(&glyph.placement.key)
-                                    .or_insert_with(Vec::new)
-                                    .push(glyph);
-                            }
-                            index
-                        });
-                        if by_key[key].iter().any(|other| {
-                            other
+                        let next = occurrences.get_or_insert_with(|| next_occurrences(glyphs));
+                        let mut later = next[i];
+                        while let Some(other) = glyphs.get(later) {
+                            if other
                                 .visible_placement(image.size, image.bearing, scroll)
                                 .is_some()
-                        }) {
-                            deferred_bytes += bytes;
-                            deferred.insert(key, image);
+                            {
+                                deferred_bytes += bytes;
+                                deferred.insert(key, image);
+                                break;
+                            }
+                            later = next[later];
                         }
                         continue;
                     };
@@ -813,6 +825,22 @@ mod tests {
         ] {
             assert_eq!(split_scroll(scroll), (whole, phase), "scroll {scroll}");
         }
+    }
+
+    #[test]
+    fn occurrence_links_skip_unrelated_keys_and_end_at_stream_length() {
+        let glyphs = [1, 2, 1, 1, 3, 2].map(|key| super::NonVectorGlyph {
+            area: 0,
+            before: 0,
+            placement: super::RasterPlacement {
+                key,
+                origin: [0; 2],
+            },
+            color: [1.0; 4],
+            depth: 0.0,
+            clip_bounds: [0; 4],
+        });
+        assert_eq!(super::next_occurrences(&glyphs), [2, 5, 3, 6, 6, 6]);
     }
 
     fn record(memory: &mut ImageMemory<usize>, keys: std::ops::Range<usize>) -> usize {

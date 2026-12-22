@@ -15,9 +15,10 @@ depth and narrow-border trade-offs and the required mask submission order.
 
 ## Raster fallback atlas
 
-Deferred from the clipped-bitmap fix after a design spar. The examples were
-worked out by hand against `RowPacker` and the restart loop in
-`src/renderer/raster_text.rs`; none has a test yet.
+The CPU tests in `renderer::raster_text::packing_tests` verify the layouts
+and exercise the competing allocation orders with `RowPacker`. They model
+the growth restart order. A future packing change should also verify
+complete draws and replay through the renderer.
 
 - [ ] **Packing drops bitmaps that would fit** - the packer keeps one open
   row, and growth packs the image that triggered it before restarting in
