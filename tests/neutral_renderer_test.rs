@@ -599,3 +599,53 @@ fn mixed_paint_order() {
         .expect("replay after growth");
     assert_eq!(visible_white(&mut gpu), plain);
 }
+
+#[test]
+#[ignore = "Requires GPU or software renderer (wgpu adapter)"]
+fn ring_preserves_subpixel_stem_coverage() {
+    let mut gpu = Fixture::new();
+    let mut host = Host {
+        ready: true,
+        ..Default::default()
+    };
+    gpu.viewport.update(
+        &gpu.queue,
+        Resolution {
+            width: 64,
+            height: 48,
+        },
+    );
+    for (hint, left) in [
+        (false, 10.0),
+        (true, 10.0),
+        (true, 10.25),
+        (true, 10.5),
+        (true, 10.75),
+    ] {
+        gpu.viewport.set_msaa_hint(&gpu.queue, hint);
+        let mut measure = |decorations: &[TextDecoration]| {
+            gpu.atlas.begin_frame();
+            gpu.record(
+                &mut host,
+                [TextArea {
+                    scale: 0.2,
+                    decorations,
+                    ..area(&[seed('I', 0)], None, left)
+                }],
+                |_| 0.5,
+            );
+            render_frame(&mut gpu)
+        };
+        // Inter I at 4.8px is narrower than one pixel. Only the white fill
+        // contributes green, regardless of how far the red ring extends.
+        let plain = measure(&[]);
+        let ring = measure(&[TextDecoration::ring(Color::rgb(255, 0, 0), 1.0)]);
+        assert!(plain.iter().any(|p| p[1] > 0));
+        for (a, b) in plain.iter().zip(ring) {
+            assert!(
+                a[1].abs_diff(b[1]) <= 1,
+                "hint {hint}, x={left}: green changed from {a:?} to {b:?}"
+            );
+        }
+    }
+}

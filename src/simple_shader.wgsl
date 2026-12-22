@@ -90,6 +90,34 @@ struct VertexOutput {
     @location(5) @interpolate(flat) clip: vec4<f32>,
 }
 
+// A filtered tap reaches half a pixel beyond its sample location.
+// Keep the outer taps inside the quad as well as the centre sample.
+const SMALL_TAP_OFFSET = 1.0 / 3.0;
+
+fn small_size_aa(ppem: f32) -> bool {
+    return (params.flags & 1u) != 0u && ppem < 16.0;
+}
+
+fn fill_padding(ppem: f32) -> f32 {
+    return select(0.5, 0.5 + SMALL_TAP_OFFSET, small_size_aa(ppem));
+}
+
+// Extend the same affine map over the padding of every glyph quad.
+// The scale comes from the actual extent even for stems narrower than
+// one pixel. Clamping it to a pixel changes fwidth as padding changes.
+fn glyph_texcoord(
+    em_rect: vec4<f32>, screen_size: vec2<f32>, corner: vec2<f32>, dilation: f32,
+) -> vec2<f32> {
+    let base = vec2<f32>(
+        mix(em_rect.x, em_rect.z, corner.x),
+        mix(em_rect.w, em_rect.y, corner.y),
+    );
+    let em_size = em_rect.zw - em_rect.xy;
+    let ems_per_pixel = em_size / max(screen_size, vec2<f32>(1.0 / 65536.0));
+    let normal = corner * 2.0 - 1.0;
+    return base + vec2<f32>(normal.x, -normal.y) * ems_per_pixel * dilation;
+}
+
 @vertex
 fn vs_main(instance: GlyphInstance, @builtin(vertex_index) vid: u32) -> VertexOutput {
     var output: VertexOutput;
@@ -106,8 +134,8 @@ fn vs_main(instance: GlyphInstance, @builtin(vertex_index) vid: u32) -> VertexOu
     // Undilated screen-space position
     let base_pos = instance.screen_rect.xy + corner * instance.screen_rect.zw;
 
-    // Apply scroll offset and dilate (push each corner outward by half a pixel)
-    let screen_pos = base_pos + params.scroll_offset + normal * 0.5;
+    let dilation = fill_padding(instance.depth_ppem.y);
+    let screen_pos = base_pos + params.scroll_offset + normal * dilation;
 
     // Convert to NDC: [0, screen_size] → [-1, 1], flip Y
     let ndc = vec2<f32>(
@@ -128,23 +156,7 @@ fn vs_main(instance: GlyphInstance, @builtin(vertex_index) vid: u32) -> VertexOu
     );
     let band_max = read_texel(instance.glyph.x + GLYPH_HEADER_TEXELS - 1u).xy;
 
-    // Undilated em-space texcoord at this corner
-    let base_texcoord = vec2<f32>(
-        mix(em_rect.x, em_rect.z, corner.x),
-        // Flip Y for em-space (font coords are Y-up, screen is Y-down)
-        mix(em_rect.w, em_rect.y, corner.y),
-    );
-
-    // Convert half-pixel dilation to em-space offset
-    let em_size = vec2<f32>(
-        em_rect.z - em_rect.x,
-        em_rect.w - em_rect.y,
-    );
-    let ems_per_pixel = em_size / max(instance.screen_rect.zw, vec2<f32>(1.0, 1.0));
-
-    // Adjust texcoord for dilation (Y negated: em Y-up, screen Y-down)
-    output.texcoord = base_texcoord + vec2<f32>(normal.x, -normal.y) * ems_per_pixel * 0.5;
-
+    output.texcoord = glyph_texcoord(em_rect, instance.screen_rect.zw, corner, dilation);
     output.banding = band_transform;
     output.glyph = vec4<i32>(
         i32(instance.glyph.x + GLYPH_HEADER_TEXELS),
@@ -378,10 +390,10 @@ fn filtered_coverage(
     base: u32, band_max: vec2<i32>, ems_per_pixel: vec2<f32>, ppem: f32,
 ) -> f32 {
     let center = render_single(coord, pixels_per_em, band_transform, base, band_max);
-    if (params.flags & 1u) == 0u || ppem >= 16.0 {
+    if !small_size_aa(ppem) {
         return center;
     }
-    let d = ems_per_pixel / 3.0;
+    let d = ems_per_pixel * SMALL_TAP_OFFSET;
     let taps = 0.25 * (
         render_single(coord + vec2<f32>(-d.x, -d.y), pixels_per_em, band_transform, base, band_max) +
         render_single(coord + vec2<f32>( d.x, -d.y), pixels_per_em, band_transform, base, band_max) +

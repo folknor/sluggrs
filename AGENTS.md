@@ -16,7 +16,7 @@ cryoglyph in iced.
 - `prepare.rs` - Synthetic italic shear (outlines otherwise pass through)
 - `prep.rs` - Mono glyph preparation
 - `band.rs` - Spatial index for shader curve lookup
-- `simple_shader.wgsl` - Vector fill shader with half-pixel quad padding
+- `simple_shader.wgsl` - Vector fill shader with padding for the active coverage samples
 - `renderer/` - Neutral wgpu 30 renderer behind the additive `wgpu` feature.
   Owns the GPU cache, atlas, viewport, decorations and raster fallback.
 - `crates/sluggrs-cosmic/` - Unpublished cosmic-text facade used by the iced

@@ -316,6 +316,7 @@ fn instance_bounds_at_depth(
     instances: &[GlyphInstance],
     scroll: [f32; 2],
     depth: f32,
+    flags: u32,
 ) -> Option<[f32; 4]> {
     let mut bounds: Option<[f32; 4]> = None;
     for instance in instances {
@@ -323,14 +324,17 @@ fn instance_bounds_at_depth(
             continue;
         }
         let [x, y, w, h] = instance.screen_rect;
-        // vs_border rasterises the mask half a pixel outside screen_rect on
-        // every side, so the union has to include that or the destination is
-        // clipped just inside the convolution's true support.
+        // Match fill_padding in the shader, including the outer small-size taps.
+        let aa = if flags & crate::SMALL_SIZE_AA != 0 && instance.ppem < 16.0 {
+            DECORATION_AA + 1.0 / 3.0
+        } else {
+            DECORATION_AA
+        };
         let rect = [
-            x + scroll[0] - DECORATION_AA,
-            y + scroll[1] - DECORATION_AA,
-            x + scroll[0] + w + DECORATION_AA,
-            y + scroll[1] + h + DECORATION_AA,
+            x + scroll[0] - aa,
+            y + scroll[1] - aa,
+            x + scroll[0] + w + aa,
+            y + scroll[1] + h + aa,
         ];
         bounds = Some(match bounds {
             None => rect,
@@ -385,10 +389,9 @@ fn push_area_fills(
     }
 }
 
-/// Antialiasing allowance the border shader adds to every dilation, in
-/// physical pixels. The same value drives quad dilation, the distance-grid
-/// radius, the fragment coverage threshold, and the CPU culling extents;
-/// they must agree or the fragment falloff is clipped at the quad edge.
+/// Half-width in physical pixels of the analytic border's coverage ramp.
+/// Small-size fill taps can extend further. The fill culling slack covers
+/// them, and the mask bounds account for them in instance_bounds_at_depth.
 pub(crate) const DECORATION_AA: f32 = 0.5;
 
 /// The largest distance-query radius any of these decorations needs, or
@@ -925,7 +928,7 @@ impl<T, K: Clone + Eq + Hash> TextRenderer<T, K> {
     }
 
     pub(crate) fn emit(&mut self, device: &Device, queue: &Queue, atlas: &mut TextAtlas<K>) {
-        let FrameView { scroll, .. } = self.frame_view.expect("recorded viewport");
+        let FrameView { scroll, flags, .. } = self.frame_view.expect("recorded viewport");
         let previous_border_instances = std::mem::take(&mut self.border_instances);
         self.draws.clear();
         self.pending_blurs.clear();
@@ -1005,7 +1008,7 @@ impl<T, K: Clone + Eq + Hash> TextRenderer<T, K> {
                         // area's glyphs share a depth.
                         for depth in distinct_depths(instances) {
                             let Some(glyph_bounds) =
-                                instance_bounds_at_depth(instances, scroll, depth)
+                                instance_bounds_at_depth(instances, scroll, depth, flags)
                             else {
                                 continue;
                             };
@@ -1626,11 +1629,20 @@ mod tests {
 
         // Each partition's bounds cover only its own glyphs, grown by the
         // half pixel the mask is actually rasterised over.
-        let aa = f64::from(DECORATION_AA) as f32;
-        let near = instance_bounds_at_depth(&instances, [0.0, 0.0], 0.25).expect("has glyphs");
+        let aa = DECORATION_AA;
+        let near = instance_bounds_at_depth(&instances, [0.0, 0.0], 0.25, 0).expect("has glyphs");
         assert_eq!(near, [-aa, -aa, 24.0 + aa, 4.0 + aa]);
-        let far = instance_bounds_at_depth(&instances, [0.0, 0.0], 0.75).expect("has glyphs");
+        let far = instance_bounds_at_depth(&instances, [0.0, 0.0], 0.75, 0).expect("has glyphs");
         assert_eq!(far, [10.0 - aa, -aa, 14.0 + aa, 4.0 + aa]);
+
+        let small = GlyphInstance {
+            ppem: 8.0,
+            ..instances[0]
+        };
+        let filtered = instance_bounds_at_depth(&[small], [0.0, 0.0], 0.25, crate::SMALL_SIZE_AA)
+            .expect("filtered mask bounds");
+        let pad = aa + 1.0 / 3.0;
+        assert_eq!(filtered, [-pad, -pad, 4.0 + pad, 4.0 + pad]);
     }
 
     #[test]
@@ -1644,7 +1656,7 @@ mod tests {
             depth: 0.5,
             ppem: 16.0,
         };
-        assert!(instance_bounds_at_depth(&[instance], [0.0, 0.0], 0.9).is_none());
+        assert!(instance_bounds_at_depth(&[instance], [0.0, 0.0], 0.9, 0).is_none());
     }
 
     #[test]

@@ -173,6 +173,20 @@ Per atlas (iced's main atlas and every group atlas alike), per frame:
   then composited source-over in command order. Glyph opacity is applied
   once after compositing.
 
+### Band and coverage invariants
+
+The index covers the packed quarter-unit control points, including maxima
+on band boundaries. It covers both fused and separate multiply-add
+rounding for the shader's band transform. A point queries one band per
+axis, so a shared endpoint can safely appear in adjacent bands. The
+root test decides which segment contributes. Both winding sums use the
+same orientation before the shader combines their weighted coverage.
+
+The vertex shader extends the screen-to-font mapping over the padding
+without clamping a subpixel stem to one pixel. Padding is half a pixel
+for a single sample. With small-size supersampling active below 16 ppem,
+the outer samples add another third of a pixel on each side.
+
 ## GlyphInstance (64 bytes)
 
 | Location | Byte offset | Format | Fields |

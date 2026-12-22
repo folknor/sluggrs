@@ -45,7 +45,8 @@ fn vs_border(instance: GlyphInstance, @builtin(vertex_index) vid: u32) -> Border
         bitcast<f32>(atlas[fill_raw]), bitcast<f32>(atlas[fill_raw + 1u]),
         bitcast<f32>(atlas[fill_raw + 2u]), bitcast<f32>(atlas[fill_raw + 3u]),
     );
-    let dilation = border.spread_px + 0.5;
+    // Ring and shadow masks need the same filtered footprint as vs_main.
+    let dilation = max(border.spread_px + 0.5, fill_padding(instance.depth_ppem.y));
     let base_pos = instance.screen_rect.xy + corner * instance.screen_rect.zw;
     // Offset translates the quad only. texcoord below is built from `corner`
     // and `normal`, both relative to the quad, so the glyph-space mapping
@@ -57,40 +58,11 @@ fn vs_border(instance: GlyphInstance, @builtin(vertex_index) vid: u32) -> Border
         -(screen_pos.y / params.screen_size.y * 2.0 - 1.0),
     );
     output.position = vec4<f32>(ndc, instance.depth_ppem.x, 1.0);
-    let base_uv = vec2<f32>(
-        mix(em_rect.x, em_rect.z, corner.x),
-        mix(em_rect.w, em_rect.y, corner.y),
-    );
-    let em_size = vec2<f32>(em_rect.z - em_rect.x, em_rect.w - em_rect.y);
-    // Same denominator as vs_main (simple_shader.wgsl): clamped to one pixel,
-    // NOT the raw dimension guarded near zero. A glyph dimension between 0
-    // and 1 px would otherwise give the decoration a different em-per-pixel
-    // scale than the fill, so their interpolated coordinates and derivatives
-    // would diverge - and a zero-spread decoration is specified to reproduce
-    // the glyph shape exactly.
-    let ems_per_pixel = em_size / max(instance.screen_rect.zw, vec2<f32>(1.0, 1.0));
-    // Built from the quad CENTRE outward rather than from a corner: the
-    // texcoord then advances at exactly ems_per_pixel per pixel for any quad
-    // size. Anchoring at the corner instead makes the gradient
-    // em_size*(1+2d)/(zw+2d), which equals ems_per_pixel only while
-    // zw >= 1 - so a sub-pixel glyph gave fill_coverage a different fwidth
-    // from fs_main, in exactly the case the shared denominator was meant to
-    // cover.
-    let em_centre = vec2<f32>(
-        (em_rect.x + em_rect.z) * 0.5,
-        (em_rect.y + em_rect.w) * 0.5,
-    );
-    let half_extent_px = instance.screen_rect.zw * 0.5 + vec2<f32>(dilation);
-    output.texcoord = em_centre
-        + vec2<f32>(normal.x, -normal.y) * ems_per_pixel * half_extent_px;
+    output.texcoord = glyph_texcoord(em_rect, instance.screen_rect.zw, corner, dilation);
     output.descriptor = instance.glyph.x;
     output.pixels_per_em = instance.depth_ppem.y;
 
-    // The screen-to-em map above is affine and uses the same ems_per_pixel
-    // denominator as vs_main, so `texcoord` IS the fill coordinate for this
-    // fragment - no separate fill varying, and matching derivatives. That
-    // holds only because a Ring has no offset; a translated quad would move
-    // the fill with it.
+    // A Ring has no offset, so this is also the original fill coordinate.
     output.banding = vec4<f32>(
         bitcast<f32>(atlas[fill_raw + 4u]), bitcast<f32>(atlas[fill_raw + 5u]),
         bitcast<f32>(atlas[fill_raw + 6u]), bitcast<f32>(atlas[fill_raw + 7u]),
