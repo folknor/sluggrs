@@ -1,4 +1,4 @@
-//! GPU A/B coverage for curve-reference perpendicular bounds.
+//! GPU regression tests for band membership, curve bounds and ray direction.
 
 use sluggrs::{
     SIMPLE_SHADER_WGSL,
@@ -16,17 +16,9 @@ enum Variant {
     VNonStrict,
 }
 
-fn glyph_data() -> Vec<i32> {
-    let outline = GlyphOutline {
-        curves: vec![QuadCurve {
-            p1: [-2.0, -2.0],
-            p2: [0.0, 0.0],
-            p3: [3.0, 2.0],
-        }],
-        bounds: [-2.0, -2.0, 3.0, 2.0],
-    };
+fn glyph_data(outline: &GlyphOutline, bands: u32) -> Vec<i32> {
     let mut scratch = PrepScratch::default();
-    let prepared = prepare_mono(&outline, 1, 1, 5.0, &mut scratch)
+    let prepared = prepare_mono(outline, bands, bands, 5.0, &mut scratch)
         .expect("synthetic outline must fit the packed i16 representation");
     let mut data = vec![
         prepared.bounds[0].to_bits() as i32,
@@ -123,7 +115,15 @@ fn coverage(
 #[ignore = "Requires GPU or software renderer (wgpu adapter)"]
 fn curve_ref_perpendicular_bounds_match_baseline() {
     let (device, queue) = common::create_test_device();
-    let data = glyph_data();
+    let outline = GlyphOutline {
+        curves: vec![QuadCurve {
+            p1: [-2.0, -2.0],
+            p2: [0.0, 0.0],
+            p3: [3.0, 2.0],
+        }],
+        bounds: [-2.0, -2.0, 3.0, 2.0],
+    };
+    let data = glyph_data(&outline, 1);
     let tolerance = 1.0 / 255.0;
 
     for entry in [
@@ -171,4 +171,133 @@ fn curve_ref_perpendicular_bounds_match_baseline() {
         (v_other_axis - v_baseline).abs() <= tolerance,
         "horizontal mutation affected vertical equality witness: {v_other_axis} vs {v_baseline}"
     );
+}
+
+fn polygon(vertices: &[[f32; 2]], bounds: [f32; 4]) -> GlyphOutline {
+    GlyphOutline {
+        bounds,
+        curves: vertices
+            .windows(2)
+            .map(|pair| QuadCurve {
+                p1: pair[0],
+                p2: pair[0],
+                p3: pair[1],
+            })
+            .collect(),
+    }
+}
+
+/// Sample a closed polygon directly in font coordinates at one pixel per unit.
+fn polygon_coverage(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    vertices: &[[f32; 2]],
+    bounds: [f32; 4],
+    [x, y]: [f32; 2],
+) -> f32 {
+    let outline = polygon(vertices, bounds);
+    let data = glyph_data(&outline, outline.curves.len() as u32);
+    let source = format!(
+        r"{SIMPLE_SHADER_WGSL}
+@fragment
+fn fs_sample(input: VertexOutput) -> @location(0) vec4<f32> {{
+    let coverage = render_single(vec2<f32>({x:?}, {y:?}), vec2<f32>(1.0),
+        input.banding, u32(input.glyph.x), input.glyph.yz);
+    return vec4<f32>(coverage);
+}}"
+    );
+    common::render_coverage(device, queue, "fs_sample", source, &data)
+}
+
+#[test]
+#[ignore = "Requires GPU or software renderer (wgpu adapter)"]
+fn split_edge_on_band_boundary_keeps_full_interior_coverage() {
+    let (device, queue) = common::create_test_device();
+    // With five bands the right edge is split at the start of band 2.
+    // Only the segment ending there contributes to the horizontal ray.
+    let vertices = [
+        [0.0, 0.0],
+        [100.0, 0.0],
+        [100.0, 40.0],
+        [100.0, 100.0],
+        [0.0, 100.0],
+        [0.0, 0.0],
+    ];
+    let bounds = [0.0, 0.0, 100.0, 100.0];
+    let horizontal = polygon_coverage(&device, &queue, &vertices, bounds, [75.0, 40.0]);
+    let transposed = vertices.map(|[x, y]| [y, x]);
+    let vertical = polygon_coverage(&device, &queue, &transposed, bounds, [40.0, 75.0]);
+    assert!(
+        horizontal > 0.99 && vertical > 0.99,
+        "horizontal {horizontal}, vertical {vertical}"
+    );
+}
+
+#[test]
+#[ignore = "Requires GPU or software renderer (wgpu adapter)"]
+fn border_winding_uses_the_packed_band_transform() {
+    let (device, queue) = common::create_test_device();
+    // The lower part of the right edge ends in band 2. Just below y=8,
+    // (y + 292) * 5 / 500 rounds to 3 and skips that edge. The packed
+    // multiply-add still selects band 2, even if the GPU fuses it.
+    let vertices = [
+        [0.0, -292.0],
+        [100.0, -292.0],
+        [100.0, 8.0],
+        [100.0, 208.0],
+        [0.0, 208.0],
+        [0.0, -292.0],
+    ];
+    let outline = polygon(&vertices, [0.0, -292.0, 100.0, 208.0]);
+    let mut data = glyph_data(&outline, 5);
+    let descriptor = data.len() / 2;
+    let border = sluggrs::renderer::border::prepare_border(&outline, 0, 1000.0, 20.0, 75.0)
+        .expect("split rectangle must admit a border");
+    data.extend_from_slice(&border.data);
+    let border_shader = include_str!("../src/renderer/border_shader.wgsl");
+    let below = 8.0_f32.next_down().to_bits();
+    let source = format!(
+        r"{SIMPLE_SHADER_WGSL}
+{border_shader}
+@fragment
+fn fs_winding() -> @location(0) vec4<f32> {{
+    let p = vec2<f32>(75.0, bitcast<f32>({below}u));
+    let winding = border_winding(p, {descriptor}u);
+    return vec4<f32>(f32(winding));
+}}"
+    );
+    let coverage = common::render_coverage(&device, &queue, "fs_winding", source, &data);
+    assert!(coverage > 0.99, "missing right-edge crossing");
+}
+
+#[test]
+#[ignore = "Requires GPU or software renderer (wgpu adapter)"]
+fn mirrored_edge_preserves_weighted_coverage() {
+    let (device, queue) = common::create_test_device();
+    let triangle = [[0.0, 0.0], [16.0, 0.0], [0.0, 8.0], [0.0, 0.0]];
+    // The sample sits 0.25 px horizontally and 0.125 px vertically outside
+    // the diagonal. Reflecting each axis exercises all four ray directions.
+    let expected = (0.25 * 0.5 + 0.375 * 0.75) / (0.5 + 0.75);
+    for flip_x in [false, true] {
+        for flip_y in [false, true] {
+            let reflect = |[x, y]: [f32; 2]| {
+                [
+                    if flip_x { 16.0 - x } else { x },
+                    if flip_y { 8.0 - y } else { y },
+                ]
+            };
+            let sample = reflect([4.0, 6.125]);
+            let coverage = polygon_coverage(
+                &device,
+                &queue,
+                &triangle.map(reflect),
+                [0.0, 0.0, 16.0, 8.0],
+                sample,
+            );
+            assert!(
+                (coverage - expected).abs() < 1.0 / 255.0,
+                "{sample:?} gave {coverage}, expected {expected}"
+            );
+        }
+    }
 }

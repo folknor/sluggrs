@@ -323,6 +323,11 @@ fn render_single(
         }
     }
 
+    // Reversing a ray reverses its signed winding on a closed contour.
+    // Give both axes the same orientation before combining partial coverage.
+    xcov = select(xcov, -xcov, h_left_ray);
+    ycov = select(ycov, -ycov, v_left_ray);
+
     // Combine coverage (original Slug formula)
     let combined = abs(xcov * xwgt + ycov * ywgt) / max(xwgt + ywgt, 1.0 / 65536.0);
     let fallback = min(abs(xcov), abs(ycov));

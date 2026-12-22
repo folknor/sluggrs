@@ -179,10 +179,16 @@ fn quadratic_distance(p: vec2<f32>, curve: mat3x2<f32>, pixels_per_unit: f32) ->
     return best;
 }
 
-fn border_winding(p: vec2<f32>, band_base: u32, bounds: vec4<f32>, band_count: u32) -> i32 {
+fn border_winding(p: vec2<f32>, descriptor: u32) -> i32 {
     var winding = 0;
-    let height = max(bounds.w - bounds.y, 1e-6);
-    let band = u32(clamp(floor((p.y - bounds.y) * f32(band_count) / height), 0.0, f32(band_count - 1u)));
+    let raw = descriptor * 2u;
+    let band_base = descriptor + u32(atlas[raw + 1u]);
+    let band_count = clamp(atlas[raw + 15u], 1, 16);
+    // Use the transform that assigned curves to bands, as in render_single.
+    // Subtracting the bounds before scaling can round across a split.
+    let scale_y = bitcast<f32>(atlas[raw + 5u]);
+    let offset_y = bitcast<f32>(atlas[raw + 14u]);
+    let band = u32(clamp(i32(p.y * scale_y + offset_y), 0, band_count - 1));
     let header = read_texel(band_base + band);
     let left = p.x < f32(header.w) * INV_UNITS;
     let list = decode_offset(select(header.y, header.z, left));
@@ -238,7 +244,6 @@ fn border_winding(p: vec2<f32>, band_base: u32, bounds: vec4<f32>, band_count: u
 /// falling to 0 half a pixel past the dilated edge.
 fn border_outer_coverage(input: BorderVertexOutput) -> f32 {
     let raw = input.descriptor * 2u;
-    let winding_offset = u32(atlas[raw + 1u]);
     let grid_offset = u32(atlas[raw + 2u]);
     let boundary_offset = u32(atlas[raw + 3u]);
     let boundary_count = u32(atlas[raw + 4u]);
@@ -248,14 +253,9 @@ fn border_outer_coverage(input: BorderVertexOutput) -> f32 {
     );
     let columns = u32(atlas[raw + 12u]);
     let rows = u32(atlas[raw + 13u]);
-    let curve_count = u32(atlas[raw + 15u]);
     let units_per_em = bitcast<f32>(atlas[raw + 6u]);
     let pixels_per_unit = input.pixels_per_em / units_per_em;
-    let band_count = clamp(curve_count, 1u, 16u);
-    let winding_base = input.descriptor + winding_offset;
-    // Corrected band data precedes the packed winding curves. Its size is the
-    // distance from winding_offset to grid_offset minus two texels per curve.
-    let inside = border_winding(input.texcoord, winding_base, bounds, band_count) != 0;
+    let inside = border_winding(input.texcoord, input.descriptor) != 0;
 
     var distance = 1e30;
     let outside_grid = input.texcoord.x < bounds.x || input.texcoord.y < bounds.y

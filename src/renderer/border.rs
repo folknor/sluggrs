@@ -938,9 +938,6 @@ pub fn prepare_border(
         });
     }
     let band_count = (quantized.curves.len() as u32).clamp(1, 16);
-    if !border_band_offsets_fit(&quantized, band_count) {
-        return Err(crate::renderer::types::PrepareError::AtlasFull);
-    }
     let bands = build_border_bands(
         &quantized,
         &locations,
@@ -954,6 +951,8 @@ pub fn prepare_border(
     let winding_texels = (bands.entries.len() / 4) as u32;
     let winding_curve_texels = (quantized.curves.len() as u32) * 2;
     let grid_offset = winding_offset + winding_texels + winding_curve_texels;
+    // Check the emitted size. Recomputing band membership with separate
+    // arithmetic can disagree at a rounded or shared endpoint.
     if grid_offset > u32::from(u16::MAX)
         || locations
             .iter()
@@ -980,14 +979,18 @@ pub fn prepare_border(
         grid_radius_units,
         ppem_ceiling,
     };
+    // Winding casts horizontal rays only. Store the exact y scale and
+    // offset in words 5 and 14 of the eight-texel descriptor. Recomputing
+    // them from the bounds in the shader can select a neighboring band.
+    // The grid radius is CPU-side admission metadata in BorderDescriptor.
+    let [_, scale_y, _, offset_y] = bands.band_transform;
     let mut data = vec![
         fill_offset as i32,
         winding_offset as i32,
         grid_offset as i32,
         boundary_offset as i32,
         boundary.len() as i32,
-        // Slot 5 is CPU bookkeeping; the shader reads units_per_em at 6.
-        grid.radius.to_bits() as i32,
+        scale_y.to_bits() as i32,
         units_per_em.to_bits() as i32,
         if grid.brute_force { 1 } else { 0 },
         quantized.bounds[0].to_bits() as i32,
@@ -996,7 +999,7 @@ pub fn prepare_border(
         quantized.bounds[3].to_bits() as i32,
         i32::from(grid.columns),
         i32::from(grid.rows),
-        grid.radius.to_bits() as i32,
+        offset_y.to_bits() as i32,
         quantized.curves.len() as i32,
     ];
     let (band_quads, _) = bands.entries.as_chunks::<4>();
@@ -1039,40 +1042,6 @@ pub fn prepare_border(
         boundary,
         grid,
     })
-}
-
-fn border_band_offsets_fit(outline: &GlyphOutline, band_count: u32) -> bool {
-    let [min_x, min_y, max_x, max_y] = outline.bounds;
-    let width = (max_x - min_x).max(f32::MIN_POSITIVE);
-    let height = (max_y - min_y).max(f32::MIN_POSITIVE);
-    let mut references = 0u64;
-    for curve in &outline.curves {
-        let curve_min_x = curve.p1[0].min(curve.p2[0]).min(curve.p3[0]);
-        let curve_max_x = curve.p1[0].max(curve.p2[0]).max(curve.p3[0]);
-        let curve_min_y = curve.p1[1].min(curve.p2[1]).min(curve.p3[1]);
-        let curve_max_y = curve.p1[1].max(curve.p2[1]).max(curve.p3[1]);
-        if curve_min_y != curve_max_y {
-            let first = ((curve_min_y - min_y) * band_count as f32 / height)
-                .floor()
-                .clamp(0.0, band_count as f32 - 1.0) as u64;
-            let last = ((curve_max_y - min_y) * band_count as f32 / height)
-                .floor()
-                .clamp(0.0, band_count as f32 - 1.0) as u64;
-            references += last - first + 1;
-        }
-        if curve_min_x != curve_max_x {
-            let first = ((curve_min_x - min_x) * band_count as f32 / width)
-                .floor()
-                .clamp(0.0, band_count as f32 - 1.0) as u64;
-            let last = ((curve_max_x - min_x) * band_count as f32 / width)
-                .floor()
-                .clamp(0.0, band_count as f32 - 1.0) as u64;
-            references += last - first + 1;
-        }
-    }
-    let band_texels = u64::from(band_count) * 2 + references * 2;
-    let last_curve = outline.curves.len().saturating_sub(1) as u64 * 2;
-    band_texels <= u64::from(u16::MAX) && band_texels + last_curve <= u64::from(u16::MAX)
 }
 
 #[cfg(test)]

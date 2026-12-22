@@ -72,6 +72,19 @@ fn quantize_i16(v: f32) -> i16 {
     ((v * 4.0).round() as i32) as i16
 }
 
+/// Include the band at the maximum. The shader counts a crossing there
+/// when the other control points are below the ray. GPU multiply-adds may
+/// be fused, so cover both roundings of the shader's band transform.
+fn band_span(min: f32, max: f32, scale: f32, offset: f32, count: usize) -> (usize, usize) {
+    let first = (min * scale + offset).min(min.mul_add(scale, offset));
+    let last = (max * scale + offset).max(max.mul_add(scale, offset));
+    // Like the shader, truncate toward zero and clamp to the available bands.
+    (
+        (first as usize).min(count - 1),
+        (last as usize).min(count - 1),
+    )
+}
+
 /// Find the optimal split coordinate for a band's dual sorted lists.
 /// Walks the descending list, tracking a monotone pointer into the ascending
 /// list, and picks the split that minimizes max(left_count, right_count).
@@ -112,6 +125,9 @@ fn find_split(
     best_split
 }
 
+/// The border winding test uses the same inclusive band spans as the fill.
+pub use build_bands as build_border_bands;
+
 /// Build the band acceleration structure for a glyph.
 ///
 /// Produces dual sorted curve lists (descending by max, ascending by min)
@@ -123,52 +139,8 @@ pub fn build_bands(
     curve_locations: &[CurveLocation],
     band_count_x: u32,
     band_count_y: u32,
-    scratch_entries: Vec<i16>,
-    scratch: &mut BandScratch,
-) -> BandData {
-    build_bands_impl(
-        outline,
-        curve_locations,
-        band_count_x,
-        band_count_y,
-        scratch_entries,
-        scratch,
-        false,
-    )
-}
-
-/// Build winding bands for the border shader. Unlike the fill bands, curves
-/// touching a band's upper edge are present in both adjacent bands. The
-/// winding root test owns endpoints half-open, so the duplicate membership
-/// cannot double count a crossing.
-pub fn build_border_bands(
-    outline: &GlyphOutline,
-    curve_locations: &[CurveLocation],
-    band_count_x: u32,
-    band_count_y: u32,
-    scratch_entries: Vec<i16>,
-    scratch: &mut BandScratch,
-) -> BandData {
-    build_bands_impl(
-        outline,
-        curve_locations,
-        band_count_x,
-        band_count_y,
-        scratch_entries,
-        scratch,
-        true,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_bands_impl(
-    outline: &GlyphOutline,
-    curve_locations: &[CurveLocation],
-    band_count_x: u32,
-    band_count_y: u32,
     mut scratch_entries: Vec<i16>,
     scratch: &mut BandScratch,
-    include_upper_boundary: bool,
 ) -> BandData {
     let [min_x, min_y, max_x, max_y] = outline.bounds;
     let width = max_x - min_x;
@@ -183,7 +155,6 @@ fn build_bands_impl(
     let offset_x = -min_x * scale_x;
     let offset_y = -min_y * scale_y;
 
-    const BAND_EPSILON: f32 = 1e-5;
     let hcount = band_count_y as usize;
     let vcount = band_count_x as usize;
 
@@ -209,11 +180,6 @@ fn build_bands_impl(
     scratch.vband_counts.resize(vcount, 0);
 
     for curve in &outline.curves {
-        let curve_min_y = curve.p1[1].min(curve.p2[1]).min(curve.p3[1]);
-        let curve_max_y = curve.p1[1].max(curve.p2[1]).max(curve.p3[1]);
-        let curve_min_x = curve.p1[0].min(curve.p2[0]).min(curve.p3[0]);
-        let curve_max_x = curve.p1[0].max(curve.p2[0]).max(curve.p3[0]);
-
         let x1_q = quantize_i16(curve.p1[0]);
         let x2_q = quantize_i16(curve.p2[0]);
         let x3_q = quantize_i16(curve.p3[0]);
@@ -224,6 +190,13 @@ fn build_bands_impl(
         let max_x_q = x1_q.max(x2_q).max(x3_q);
         let min_y_q = y1_q.min(y2_q).min(y3_q);
         let max_y_q = y1_q.max(y2_q).max(y3_q);
+
+        // Rounding fractional outlines to the packed grid can move a
+        // crossing into an adjacent band. Index the geometry the GPU reads.
+        let curve_min_x = f32::from(min_x_q) * 0.25;
+        let curve_max_x = f32::from(max_x_q) * 0.25;
+        let curve_min_y = f32::from(min_y_q) * 0.25;
+        let curve_max_y = f32::from(max_y_q) * 0.25;
 
         scratch.max_x_keys.push(curve_max_x);
         scratch.max_y_keys.push(curve_max_y);
@@ -239,16 +212,7 @@ fn build_bands_impl(
         let mut hband_min = 0;
         let mut hband_max = 0;
         if !is_horizontal {
-            hband_min = (curve_min_y * scale_y + offset_y)
-                .floor()
-                .clamp(0.0, hcount as f32 - 1.0) as usize;
-            let upper_bias = if include_upper_boundary {
-                0.0
-            } else {
-                BAND_EPSILON
-            };
-            hband_max = ((curve_max_y * scale_y + offset_y - upper_bias).floor())
-                .clamp(0.0, hcount as f32 - 1.0) as usize;
+            (hband_min, hband_max) = band_span(curve_min_y, curve_max_y, scale_y, offset_y, hcount);
             for count in &mut scratch.hband_counts[hband_min..=hband_max] {
                 *count += 1;
             }
@@ -257,16 +221,7 @@ fn build_bands_impl(
         let mut vband_min = 0;
         let mut vband_max = 0;
         if !is_vertical {
-            vband_min = (curve_min_x * scale_x + offset_x)
-                .floor()
-                .clamp(0.0, vcount as f32 - 1.0) as usize;
-            let upper_bias = if include_upper_boundary {
-                0.0
-            } else {
-                BAND_EPSILON
-            };
-            vband_max = ((curve_max_x * scale_x + offset_x - upper_bias).floor())
-                .clamp(0.0, vcount as f32 - 1.0) as usize;
+            (vband_min, vband_max) = band_span(curve_min_x, curve_max_x, scale_x, offset_x, vcount);
             for count in &mut scratch.vband_counts[vband_min..=vband_max] {
                 *count += 1;
             }
@@ -510,6 +465,47 @@ mod tests {
                 offset: i as u32 * 2,
             })
             .collect()
+    }
+
+    #[test]
+    fn band_spans_include_packed_endpoints_on_both_axes() {
+        // In the first case the upper endpoint is on a band boundary.
+        // In the second, packing moves both ends across the outer boundaries
+        // (20.0625 and 59.9375) into bands 0 and 3.
+        for (bounds, start, end) in [
+            ([0.0, 0.0, 80.0, 80.0], 0.0, 60.0),
+            ([0.125, 0.125, 79.875, 79.875], 20.1, 59.9),
+        ] {
+            let outline = GlyphOutline {
+                bounds,
+                curves: vec![QuadCurve {
+                    p1: [start; 2],
+                    p2: [start; 2],
+                    p3: [end; 2],
+                }],
+            };
+            let bands = build_bands(
+                &outline,
+                &sequential_locations(1),
+                4,
+                4,
+                Vec::new(),
+                &mut BandScratch::default(),
+            );
+            for (i, header) in bands.entries[..8 * 4].as_chunks::<4>().0.iter().enumerate() {
+                assert_eq!(header[0], 1, "missing {start}..{end} in band {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn band_spans_cover_fused_and_separate_rounding() {
+        // For bounds [-97, 297], the packed endpoint maps to 3 with a
+        // fused multiply-add and just below 3 with separate operations.
+        let scale = 4.0 / 394.0;
+        let offset = 97.0 * scale;
+        assert_eq!(band_span(-97.0, 198.5, scale, offset, 4), (0, 3));
+        assert_eq!(band_span(198.5, 297.0, scale, offset, 4), (2, 3));
     }
 
     #[test]
