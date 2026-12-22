@@ -7,8 +7,9 @@ depth and narrow-border trade-offs and the required mask submission order.
 
 - [ ] **Unenforced encoder contract** - dropping the mask commands silently
   loses the shadow. Enforcing submission would require host API changes.
-- [ ] **Solid underlay overlap** - investigate excess coverage where both
-  fill and outer edge are partial at narrow borders.
+- [x] **Solid underlay overlap** - measured in `solid_underlay_coverage`.
+  Peak excess at 0.25 px was 48/255 alpha. Use Ring for a disjoint edge.
+  Solid retains its source-over behavior.
 - [Parked] WGSL `select` does not short-circuit, so the blur's
   zero-extension still issues a texture fetch for every out-of-domain tap
   and discards it. A cost, not a fault.

@@ -86,6 +86,31 @@ coverage. A Solid underlay instead covers the whole outer shape. Its
 combined opaque coverage is `f + o * (1 - f)`, which can exceed `o` at
 narrow borders where both coverages are partial.
 
+For a narrow, centered outline where fill and border must divide the edge
+coverage, use Ring. Use Solid when the underlay should show through a
+translucent fill or extend behind other glyphs in the area.
+
+The `solid_underlay_coverage` GPU test renders isolated Inter `I V a O`
+at 12, 24 and 48 ppem, with four quarter-pixel phases at each size. On an
+RTX 3080 with a single-sampled BGRA8 sRGB target and opaque white paints,
+the largest differences across the scene were as follows. Alpha compares
+Solid with the larger of the separately rendered fill and outer coverages.
+Intensity compares the encoded white-on-black result of Solid with Ring.
+Both columns use 8-bit values.
+
+| Physical spread (px) | Peak excess alpha | Peak excess sRGB intensity |
+| ---: | ---: | ---: |
+| 0.125 | 59 | 36 |
+| 0.25 | 48 | 25 |
+| 0.5 | 18 | 10 |
+| 0.75 | 4 | 2 |
+| 1 | 1 | 1 |
+| 1.25, 1.5, 2 | 0 | 0 |
+
+Ring matched the larger coverage at every sampled pixel. These measurements
+do not establish a universal spread threshold. The fill and outer edge use
+different coverage estimators.
+
 Culling takes the largest reach in each direction. A decoration with
 physical radius `r` and horizontal offset `dx` extends left by
 `max(0, r - dx)` and right by `max(0, r + dx)`. The vertical rule uses

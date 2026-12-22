@@ -67,6 +67,10 @@ name = "neutral_renderer_test"
 required-features = ["wgpu"]
 
 [[test]]
+name = "solid_coverage_test"
+required-features = ["wgpu"]
+
+[[test]]
 name = "solver_regression_test"
 required-features = ["wgpu"]
 
