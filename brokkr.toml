@@ -125,8 +125,15 @@ features = ["sluggrs-cosmic/hotpath", "sluggrs/hotpath"]
 name = "hotpath-alloc"
 features = ["sluggrs-cosmic/hotpath-alloc", "sluggrs/hotpath-alloc"]
 
-# Keep the production dependency boundary closed. These are manifest rules;
-# brokkr does not currently evaluate an isolated, resolved feature graph.
+# Check the isolated core's resolved graph, including transitive dependencies.
+# The manifest rules below also constrain direct dependencies and optionality.
+[[dependency_rule]]
+name = "core-no-wgpu"
+sweep = "core"
+from = "sluggrs"
+forbid = ["wgpu"]
+kinds = ["normal", "build"]
+
 [[dependency_rule]]
 name = "sluggrs-production-dependencies"
 from = "sluggrs"
