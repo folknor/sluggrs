@@ -56,7 +56,7 @@ supplement and raster dependencies. They work for anonymous areas too.
 Prepare calls the depth mapper once per logical glyph that passes the
 conservative coverage test, in current area, run and glyph order. Unknown
 glyph coverage survives this test. The actual vector or raster quad can
-still be culled. A raster restart reuses the mapped depth, and Ring, shadow
+still be culled. Raster placement reuses the mapped depth, and Ring, shadow
 and mask draws reuse the depth of their fill. Replay keeps the stream's
 already resolved depths. Vector upload reuse compares the resulting instance
 streams.
@@ -183,19 +183,42 @@ thousands of pixels wide by one step. The shader reads one texel per pixel
 at whole-pixel positions and four otherwise. The [performance
 record](performance.md) has the measured cost.
 
+### Bitmap placement and replay
+
 Each renderer selects a raster pipeline for its multisample and depth/stencil
-settings. The texture and the cache of packed images remain shared. Bitmaps
-that share no area with the clip are culled before packing once bearings
-are known. On a cold miss with a clipped first occurrence, the renderer
-can hold the pixels until the first visible placement of the same key.
-This preserves visible packing order. It defers up to 16 MiB of pixel
-buffers or one larger image alone. Additional images can require a second
-request, as can texture growth and repacking. The image triggering a
-repack is kept across the restart even if it exceeds that budget.
-If the texture is at its maximum size and stale entries occupy space,
-packing can restart once with a fresh texture of the same size,
-keeping the image that triggered it. A stream that still cannot fit draws
-the glyphs that fit and refuses replay, allowing the next prepare to retry.
+settings. The texture and packed image cache remain shared. The renderer
+resolves dimensions and bearings, counts visible occurrences per key, and
+tries to append new keys in first-visible order on a copy of the allocator.
+After packing, it emits vertices in original paint order with the original
+area, tint and depth of each occurrence. A fully resident stream skips
+planning.
+
+If any append fails, the renderer compares that partial layout with fresh
+layouts at the current size and larger sizes up to the device limit. It tries
+paint order, the image that triggered growth first, tallest first with reuse
+of earlier rows, most occurrences first and smallest area first. It considers
+both doubling and the size required by each successive growth trigger.
+This search can miss a feasible layout.
+
+The score counts visible occurrences, then distinct visible keys, then
+previously resident keys among those placed. A tie preserves the current
+texture. Among fresh layouts the first best score wins, searching smaller
+sizes first. When a same-size replacement would evict other keys, the
+renderer grows the texture if possible so alternating streams can share it.
+A replacement must still beat append after any failed pixel requests.
+Only installing it changes the binding and generation. A partial draw
+refuses replay so a later prepare can retry.
+
+A clipped first occurrence can defer pixels until the first visible use.
+The renderer holds up to 16 MiB of deferred pixel buffers or one larger
+image alone. A separate 16 MiB budget holds newly visible pixels during
+planning. Both charge buffer capacity. The first image that fails to append
+is held separately even if it exceeds the budget. Beyond the visible budget
+the renderer can upload directly to unused append slots. Replacement may
+require another provider call for spilled or previously resident images.
+The renderer validates their dimensions, bearings, format and row layout
+before uploading them. The budgets exclude temporary conversion buffers,
+GPU resources and queued writes.
 
 Each renderer remembers the size and bearings of its clipped images, and
 which images are empty or exceed the device texture limit. A glyph that

@@ -28,8 +28,11 @@ struct Host {
     ready: bool,
     empty_image: Option<usize>,
     one_shot_image: Option<usize>,
+    one_shot_images: bool,
     /// One opaque mask pixel with a chosen allocation capacity in bytes.
     mask_capacities: HashMap<usize, usize>,
+    /// Solid alpha masks with no bearings, by key.
+    solid_masks: HashMap<usize, ([u32; 2], u8)>,
     /// Premultiplied RGBA8 images with no bearings, by key.
     images: HashMap<usize, ([u32; 2], Vec<[u8; 4]>)>,
     walks: usize,
@@ -94,7 +97,8 @@ impl TextHost for Host {
     }
 
     fn raster_image(&mut self, key: &usize) -> RasterResult {
-        let repeated = self.one_shot_image == Some(*key) && self.image_requests.contains(key);
+        let repeated = (self.one_shot_images || self.one_shot_image == Some(*key))
+            && self.image_requests.contains(key);
         self.image_requests.push(*key);
         if repeated {
             return RasterResult::Unavailable;
@@ -111,6 +115,15 @@ impl TextHost for Host {
                 stride: 1,
                 color: false,
                 pixels,
+            });
+        }
+        if let Some(&([width, height], alpha)) = self.solid_masks.get(key) {
+            return RasterResult::Image(RasterImage {
+                size: [width, height],
+                bearing: [0, 0],
+                stride: width as usize,
+                color: false,
+                pixels: vec![alpha; (width * height) as usize],
             });
         }
         if let Some((size, pixels)) = self.images.get(key) {
@@ -347,10 +360,7 @@ fn raster_growth_does_not_remap_depth_and_stamp_invalidates_replay() {
         0.5
     });
     assert_eq!(callback, [1, 2, 3]);
-    assert!(
-        host.image_requests.len() > 2,
-        "raster growth must restart packing"
-    );
+    assert_eq!(host.image_requests, [2, 3], "growth reuses resolved pixels");
     assert_eq!(host.origins, [[10, 30]; 2]);
     gpu.finish();
 
@@ -487,6 +497,206 @@ fn raster_at_limit_reclaims_old_entries_and_retries_incomplete_streams() {
     gpu.finish();
 }
 
+fn packing_fixture(limit: u32) -> Fixture {
+    let mut gpu = Fixture::with_limit(limit);
+    gpu.atlas.set_raster_stamp(Some(RasterStamp {
+        namespace: 1,
+        generation: 0,
+    }));
+    gpu
+}
+
+fn packing_host(sizes: &[[u32; 2]]) -> Host {
+    Host {
+        ready: true,
+        solid_masks: sizes
+            .iter()
+            .enumerate()
+            .map(|(key, &size)| (key, (size, packing_alpha(key))))
+            .collect(),
+        ..Default::default()
+    }
+}
+
+fn packing_alpha(key: usize) -> u8 {
+    48 + 20 * key as u8
+}
+
+fn packing_area(seed: &Seed, lane: usize) -> TextArea<'_, [Seed]> {
+    // Earlier images start lower, and later images start farther right.
+    // The top-left pixels of each image therefore remain isolated.
+    TextArea {
+        top: (80 - lane * 8) as f32,
+        ..area(std::slice::from_ref(seed), None, (lane * 8) as f32)
+    }
+}
+
+fn record_packing(gpu: &mut Fixture, host: &mut Host, seeds: &[Seed]) {
+    gpu.atlas.begin_frame();
+    gpu.record(
+        host,
+        seeds
+            .iter()
+            .enumerate()
+            .map(|(lane, seed)| packing_area(seed, lane)),
+        |_| 0.5,
+    );
+}
+
+fn assert_packing_pixels(pixels: &[[u8; 4]], expected: &[u8]) {
+    for (lane, &alpha) in expected.iter().enumerate() {
+        let x = lane * 8 + 4;
+        let y = 30 + 80 - lane * 8 + 4;
+        assert_eq!(pixels[y * 800 + x][3], alpha, "lane {lane}");
+    }
+}
+
+#[test]
+#[ignore = "Requires GPU or software renderer (wgpu adapter)"]
+fn raster_packing_keeps_the_old_binding_if_a_resident_cannot_be_reloaded() {
+    let mut gpu = packing_fixture(2048);
+    let mut host = packing_host(&[[700, 700]; 2]);
+    let seeds = [mask(0), mask(1)];
+    host.one_shot_image = Some(0);
+    record_packing(&mut gpu, &mut host, &seeds[..1]);
+    let original = render_frame(&mut gpu);
+
+    let mut observer = TextRenderer::new(
+        &mut gpu.atlas,
+        &gpu.device,
+        wgpu::MultisampleState::default(),
+        None,
+    );
+    std::mem::swap(&mut gpu.renderer, &mut observer);
+    record_packing(&mut gpu, &mut host, &seeds);
+    assert_eq!(host.image_requests, [0, 1, 0]);
+    assert!(render_frame(&mut gpu) == original);
+
+    gpu.atlas.begin_frame();
+    assert!(gpu.renderer.replay(&mut gpu.atlas, &gpu.viewport).is_err());
+    std::mem::swap(&mut gpu.renderer, &mut observer);
+    gpu.renderer
+        .replay(&mut gpu.atlas, &gpu.viewport)
+        .expect("old binding remains valid");
+    assert!(render_frame(&mut gpu) == original);
+
+    host.one_shot_image = None;
+    record_packing(&mut gpu, &mut host, &seeds);
+    assert_packing_pixels(
+        &render_frame(&mut gpu),
+        &[packing_alpha(0), packing_alpha(1)],
+    );
+}
+
+#[test]
+#[ignore = "Requires GPU or software renderer (wgpu adapter)"]
+fn raster_packing_grows_to_accommodate_alternating_streams() {
+    let mut gpu = packing_fixture(2048);
+    let mut host = packing_host(&[[700, 700]; 2]);
+    for key in [0, 1, 0, 1, 0, 1] {
+        record_packing(&mut gpu, &mut host, &[mask(key)]);
+        assert_packing_pixels(&render_frame(&mut gpu), &[packing_alpha(key)]);
+    }
+    assert_eq!(host.image_requests, [0, 1, 0]);
+}
+
+#[test]
+#[ignore = "Requires GPU or software renderer (wgpu adapter)"]
+fn raster_packing_draws_all_feasible_streams_with_one_shot_images() {
+    for (limit, sizes) in [
+        (2048, &[[900, 100], [1200, 700], [800, 1500]][..]),
+        (2048, &[[900, 700], [1200, 100], [800, 1500]][..]),
+        (1024, &[[600, 510], [600, 509], [400, 508], [400, 507]][..]),
+    ] {
+        let mut gpu = packing_fixture(limit);
+        let mut host = packing_host(sizes);
+        host.one_shot_images = true;
+        let seeds: Vec<_> = (0..sizes.len()).map(mask).collect();
+        let expected: Vec<_> = (0..sizes.len()).map(packing_alpha).collect();
+
+        record_packing(&mut gpu, &mut host, &seeds);
+        host.image_requests.sort_unstable();
+        assert_eq!(host.image_requests, (0..sizes.len()).collect::<Vec<_>>());
+        let pixels = render_frame(&mut gpu);
+        assert_packing_pixels(&pixels, &expected);
+
+        gpu.atlas.begin_frame();
+        gpu.renderer
+            .replay(&mut gpu.atlas, &gpu.viewport)
+            .expect("all feasible images must be resident");
+        assert!(render_frame(&mut gpu) == pixels);
+    }
+}
+
+#[test]
+#[ignore = "Requires GPU or software renderer (wgpu adapter)"]
+fn raster_packing_keeps_better_partial_atlas_without_replacement() {
+    let mut gpu = packing_fixture(2048);
+    let mut sizes = [[256, 256]; 10];
+    sizes[0] = [2048, 2048];
+    let mut host = packing_host(&sizes);
+    let seeds: Vec<_> = (0..sizes.len()).map(mask).collect();
+    let mut expected: Vec<_> = (0..sizes.len()).map(packing_alpha).collect();
+    expected[0] = 0;
+    record_packing(&mut gpu, &mut host, &seeds);
+    let pixels = render_frame(&mut gpu);
+    assert_packing_pixels(&pixels, &expected);
+
+    // A second renderer keeps a complete stream referencing a resident key.
+    // Replacing the texture during an equal-scoring retry would invalidate it.
+    let mut observer = TextRenderer::new(
+        &mut gpu.atlas,
+        &gpu.device,
+        wgpu::MultisampleState::default(),
+        None,
+    );
+    std::mem::swap(&mut gpu.renderer, &mut observer);
+    record_packing(&mut gpu, &mut host, &seeds[1..2]);
+    gpu.finish();
+    std::mem::swap(&mut gpu.renderer, &mut observer);
+
+    for _ in 0..2 {
+        gpu.atlas.begin_frame();
+        assert!(gpu.renderer.replay(&mut gpu.atlas, &gpu.viewport).is_err());
+        host.image_requests.clear();
+        gpu.record(
+            &mut host,
+            seeds
+                .iter()
+                .enumerate()
+                .map(|(lane, seed)| packing_area(seed, lane)),
+            |_| 0.5,
+        );
+        assert_eq!(
+            host.image_requests,
+            [0],
+            "only the missing image needs a retry"
+        );
+        assert!(render_frame(&mut gpu) == pixels);
+
+        std::mem::swap(&mut gpu.renderer, &mut observer);
+        gpu.atlas.begin_frame();
+        gpu.renderer
+            .replay(&mut gpu.atlas, &gpu.viewport)
+            .expect("equal scores must preserve resident bindings");
+        gpu.finish();
+        std::mem::swap(&mut gpu.renderer, &mut observer);
+    }
+}
+
+#[test]
+#[ignore = "Requires GPU or software renderer (wgpu adapter)"]
+fn raster_packing_prioritizes_visible_occurrences_over_distinct_keys() {
+    let mut gpu = packing_fixture(1024);
+    let mut host = packing_host(&[[256, 256], [256, 256], [1024, 1024]]);
+    let seeds = [mask(0), mask(1), mask(2), mask(2), mask(2)];
+    record_packing(&mut gpu, &mut host, &seeds);
+    assert_packing_pixels(
+        &render_frame(&mut gpu),
+        &[0, 0, packing_alpha(2), packing_alpha(2), packing_alpha(2)],
+    );
+}
+
 #[test]
 #[ignore = "Requires GPU or software renderer (wgpu adapter)"]
 fn oversized_raster_is_settled_until_the_provider_changes() {
@@ -607,6 +817,34 @@ fn clipped_first_use_preserves_visible_bitmap_packing_order() {
 }
 
 const DEFERRED_LIMIT: usize = 16 * 1024 * 1024;
+
+#[test]
+#[ignore = "Requires GPU or software renderer (wgpu adapter)"]
+fn raster_packing_bounds_visible_staging_and_pins_the_growth_trigger() {
+    let mut gpu = packing_fixture(2048);
+    let mut host = Host {
+        ready: true,
+        mask_capacities: HashMap::from([(0, DEFERRED_LIMIT), (1, 1)]),
+        solid_masks: HashMap::from([(2, ([1024, 1024], 160)), (3, ([1023, 1024], 200))]),
+        one_shot_image: Some(2),
+        ..Default::default()
+    };
+    // The first pixel consumes the staging budget. The second spills to
+    // an unused slot. Key 2 triggers growth, and key 3 has no append slot.
+    record_packing(&mut gpu, &mut host, &[mask(0), mask(1), mask(2), mask(3)]);
+    assert_eq!(host.image_requests, [0, 1, 2, 3, 1, 3]);
+    let pixels = render_frame(&mut gpu);
+    for (lane, alpha) in [255, 255, 160, 200].into_iter().enumerate() {
+        let x = lane * 8;
+        let y = 110 - x;
+        assert_eq!(pixels[y * 800 + x][3], alpha, "lane {lane}");
+    }
+    gpu.atlas.begin_frame();
+    gpu.renderer
+        .replay(&mut gpu.atlas, &gpu.viewport)
+        .expect("all four images restored");
+    assert!(render_frame(&mut gpu) == pixels);
+}
 
 #[test]
 #[ignore = "Requires GPU or software renderer (wgpu adapter)"]
@@ -1023,7 +1261,7 @@ fn mixed_paint_order() {
         assert_eq!(draw(&[&[r, v, r, v]]), foreground, "alternating fills");
     }
 
-    // The second distinct 700px mask forces an atlas restart. Only that
+    // The second distinct 700px mask forces atlas growth. Only that
     // mask should erase the right H, even with an empty image between runs.
     host.empty_image = Some(3);
     host.image_requests.clear();
@@ -1042,7 +1280,7 @@ fn mixed_paint_order() {
     assert_eq!(
         host.image_requests,
         [3, 2, 1],
-        "growth must restart packing without asking for the empty image again"
+        "growth must restore the resident image without asking for the empty image again"
     );
     assert_eq!(visible_white(&mut gpu), plain);
     gpu.atlas.begin_frame();

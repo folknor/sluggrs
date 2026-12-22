@@ -16,35 +16,13 @@ depth and narrow-border trade-offs and the required mask submission order.
 
 ## Raster fallback atlas
 
-The CPU tests in `renderer::raster_text::packing_tests` verify the layouts
-and exercise the competing allocation orders with `RowPacker`. They model
-the growth restart order. A future packing change should also verify
-complete draws and replay through the renderer.
-
-- [ ] **Packing drops bitmaps that would fit** - the packer keeps one open
-  row, and growth packs the image that triggered it before restarting in
-  paint order. Once the texture is at its maximum and every packed entry
-  belongs to the visible stream, repacking is not attempted, so the loss
-  repeats on every prepare. Sizes are width x height in paint order:
-  - Max 2048, starting at 1024: 900x100, 1200x700, 800x1500 loses the
-    third. Paint order in an empty texture fits all three.
-  - Swapping the first two heights (900x700, 1200x100, 800x1500) works
-    today and fails in paint order. Reordering growth alone only trades one
-    case for the other.
-  - Max 1024: 600x510, 600x509, 400x508, 400x507 fits as two rows, but
-    tallest-first with a single open row loses the last. First-fit over all
-    open rows, tallest first, handles it.
-
-  Direction: separate resolving images from placing them, simulate
-  placements on a copy of the packer, then commit one. Constraints found:
-  - Keep the best partial candidate across all sizes. One 2048x2048 plus
-    nine 256x256 places nine at 1024 and one at 2048.
-  - Score partial candidates by visible occurrences, then distinct keys,
-    then residency. Replace the texture only for a strictly better score,
-    so a stream that never fits does not churn.
-  - Bound the pixels held between resolving and placing. A thousand
-    distinct 700x700 images is about 2 GB of RGBA.
-- [ ] **Growth decodes the visible prefix again** - copying the old texture
+- [x] **Raster placement planner** - the three known counterexamples
+  draw completely and replay with one-shot images. The planner preserves
+  better partial placements across sizes and keeps the binding on ties.
+  See [bitmap placement and replay](../reference/wgpu-renderer.md#bitmap-placement-and-replay).
+- [ ] **Avoid re-decoding resident images during growth** - newly resolved
+  pixels within the staging budget now survive planning. For layouts that
+  preserve existing slots, copying the old texture
   into the larger one on the GPU would keep every slot valid. Pending
   `write_texture` calls flush ahead of a submit, so the order works out even
   with the caller's encoder still open. But submitting inside `record` can

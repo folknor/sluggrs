@@ -164,10 +164,14 @@ struct CachedGlyph {
     is_color: bool,
 }
 
+mod planner;
+use planner::{Request, Score, Slot};
+
 #[cfg(test)]
 mod packing_tests;
 
 /// Simple row-packing atlas allocator.
+#[derive(Clone)]
 struct RowPacker {
     width: u32,
     height: u32,
@@ -214,6 +218,60 @@ impl RowPacker {
         self.cursor_y = 0;
         self.row_height = 0;
     }
+}
+
+// Separate budgets let a clipped key release its reservation on first
+// visible use even while we compare layouts. The first miss that cannot
+// append is kept independently, since it may only be available once.
+const STAGING_BYTES: usize = 16 * 1024 * 1024;
+
+struct Image<'a, K> {
+    key: &'a K,
+    bearing: [i32; 2],
+    color: bool,
+    append: Option<Slot>,
+    pixels: Option<RasterImage>,
+}
+
+impl<K> Image<'_, K> {
+    fn cached(&self, size: [u32; 2], (x, y): Slot) -> CachedGlyph {
+        CachedGlyph {
+            atlas_x: x,
+            atlas_y: y,
+            atlas_w: size[0] as u16,
+            atlas_h: size[1] as u16,
+            placement_left: self.bearing[0],
+            placement_top: self.bearing[1],
+            is_color: self.color,
+        }
+    }
+}
+
+fn upload(queue: &Queue, texture: &wgpu::Texture, (x, y): Slot, image: &RasterImage) {
+    let [w, h] = image.size;
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d {
+                x: x.into(),
+                y: y.into(),
+                z: 0,
+            },
+            aspect: wgpu::TextureAspect::All,
+        },
+        &to_rgba(image),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(w * 4),
+            rows_per_image: None,
+        },
+        wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+    );
 }
 
 /// Shared raster GPU resources, owned by `TextAtlas`.
@@ -379,226 +437,314 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
         runs: &mut Vec<RasterRun>,
         memory: &mut ImageMemory<K>,
     ) -> (Vec<RasterVertex>, Vec<K>, bool) {
+        memory.begin_record();
+        let unavailable = if glyphs
+            .iter()
+            .all(|nv| self.glyph_cache.contains_key(&nv.placement.key))
+        {
+            false
+        } else {
+            self.prepare_images(queue, host, glyphs, scroll, memory)
+        };
         let mut instances = Vec::new();
         let mut keys = Vec::new();
-        memory.begin_record();
-        // Preserve visible packing order. Hold a clipped miss only if it
-        // becomes visible later, and always keep the image forcing a repack.
-        // Allow one large image alone. Beyond the budget, fall back to
-        // requesting pixels at first visible use as for a later frame.
-        const DEFERRED_BYTES: usize = 16 * 1024 * 1024;
+        runs.clear();
+        // Placement can reorder uploads. Walk the original stream to keep
+        // area boundaries, vector interleaving, tint and depth unchanged.
+        for nv in glyphs {
+            let key = &nv.placement.key;
+            let Some(&cached) = self.glyph_cache.get(key) else {
+                continue;
+            };
+            let size = [cached.atlas_w.into(), cached.atlas_h.into()];
+            let bearing = [cached.placement_left, cached.placement_top];
+            let Some(placement) = nv.visible_placement(size, bearing, scroll) else {
+                memory.learn(key, ImageState::Clipped { size, bearing });
+                continue;
+            };
+            let color = if cached.is_color {
+                // Color emoji: vertex color is alpha-only tint
+                let a = nv.color[3];
+                [a, a, a, a]
+            } else {
+                // Mask glyph: vertex color is premultiplied RGBA
+                let [r, g, b, a] = nv.color;
+                [r * a, g * a, b * a, a]
+            };
+
+            let index = instances.len() as u32;
+            if let Some(last) = runs.last_mut()
+                && last.area == nv.area
+                && last.before == nv.before
+            {
+                last.range.end += 1;
+            } else {
+                runs.push(RasterRun {
+                    area: nv.area,
+                    before: nv.before,
+                    range: index..index + 1,
+                });
+            }
+            keys.push(key.clone());
+            instances.push(RasterVertex {
+                placement,
+                size: [cached.atlas_w, cached.atlas_h],
+                atlas_origin: [cached.atlas_x, cached.atlas_y],
+                color,
+                depth: nv.depth,
+            });
+        }
+
+        self.frame_used.extend(keys.iter().cloned());
+        memory.end_record();
+        (instances, keys, unavailable)
+    }
+
+    fn prepare_images(
+        &mut self,
+        queue: &Queue,
+        host: &mut impl TextHost<ImageKey = K>,
+        glyphs: &[NonVectorGlyph<K>],
+        scroll: [f32; 2],
+        memory: &mut ImageMemory<K>,
+    ) -> bool {
         let mut deferred: FxHashMap<&K, RasterImage> = FxHashMap::default();
         let mut deferred_bytes = 0usize;
         let mut occurrences = None;
-        // Only entries predating this stream can be reclaimed. Growth or a
-        // single repack discards all of them, even if this stream cannot fit.
-        let mut may_repack = !self.glyph_cache.is_empty();
+        let mut staged = 0usize;
+        let mut append = self.packer.clone();
+        let mut trigger = None;
+        let mut requests: Vec<Request> = Vec::new();
+        let mut images: Vec<Image<'_, K>> = Vec::new();
+        let mut indices: FxHashMap<&K, Option<usize>> = FxHashMap::default();
+        let mut unavailable = false;
 
-        'restart: loop {
-            runs.clear();
-            instances.clear();
-            keys.clear();
-            let mut unavailable = false;
-
-            for (i, nv) in glyphs.iter().enumerate() {
-                let key = &nv.placement.key;
-                let (cached, placement) = if let Some(&cached) = self.glyph_cache.get(key) {
-                    let size = [cached.atlas_w.into(), cached.atlas_h.into()];
-                    let bearing = [cached.placement_left, cached.placement_top];
-                    let Some(placement) = nv.visible_placement(size, bearing, scroll) else {
-                        // The texture may be replaced before the next lookup.
-                        memory.learn(key, ImageState::Clipped { size, bearing });
+        for (i, nv) in glyphs.iter().enumerate() {
+            let key = &nv.placement.key;
+            if let Some(&known) = indices.get(key) {
+                let Some(index) = known else { continue };
+                let request = &mut requests[index];
+                if nv
+                    .visible_placement(request.size, images[index].bearing, scroll)
+                    .is_some()
+                {
+                    request.uses += 1;
+                }
+                continue;
+            }
+            let (size, info) = if let Some(cached) = self.glyph_cache.get(key) {
+                let size = [cached.atlas_w.into(), cached.atlas_h.into()];
+                let bearing = [cached.placement_left, cached.placement_top];
+                if nv.visible_placement(size, bearing, scroll).is_none() {
+                    memory.learn(key, ImageState::Clipped { size, bearing });
+                    continue;
+                }
+                (
+                    size,
+                    Image {
+                        key,
+                        bearing,
+                        color: cached.is_color,
+                        append: Some((cached.atlas_x, cached.atlas_y)),
+                        pixels: None,
+                    },
+                )
+            } else {
+                match memory.recall(key) {
+                    Some(ImageState::Never) => continue,
+                    Some(ImageState::Clipped { size, bearing })
+                        if nv.visible_placement(size, bearing, scroll).is_none() =>
+                    {
                         continue;
-                    };
-                    (cached, placement)
-                } else {
-                    match memory.recall(key) {
-                        Some(ImageState::Never) => continue,
-                        Some(ImageState::Clipped { size, bearing })
-                            if nv.visible_placement(size, bearing, scroll).is_none() =>
-                        {
+                    }
+                    _ => {}
+                }
+                let image = match deferred.remove(key) {
+                    Some(image) => {
+                        deferred_bytes -= image.pixels.capacity();
+                        image
+                    }
+                    None => match host.raster_image(key) {
+                        RasterResult::Image(image) => image,
+                        RasterResult::Empty => {
+                            memory.learn(key, ImageState::Never);
                             continue;
                         }
-                        _ => {}
-                    }
-                    let image = match deferred.remove(key) {
-                        Some(image) => {
-                            deferred_bytes -= image.pixels.capacity();
-                            image
-                        }
-                        None => match host.raster_image(key) {
-                            RasterResult::Image(image) => image,
-                            RasterResult::Empty => {
-                                memory.learn(key, ImageState::Never);
-                                continue;
-                            }
-                            RasterResult::Unavailable => {
-                                unavailable = true;
-                                continue;
-                            }
-                        },
-                    };
-                    let [w, h] = image.size;
-                    if w == 0 || h == 0 {
-                        memory.learn(key, ImageState::Never);
-                        continue;
-                    }
-                    if !has_valid_layout(&image) {
-                        unavailable = true;
-                        continue;
-                    }
-                    // The limit is fixed for the device, so preparing again
-                    // cannot help and the stream may replay without it.
-                    if w.max(h) > self.max_size {
-                        log::warn!("Raster glyph {w}x{h} exceeds the atlas size limit");
-                        memory.learn(key, ImageState::Never);
-                        continue;
-                    }
-                    let clipped = ImageState::Clipped {
-                        size: image.size,
-                        bearing: image.bearing,
-                    };
-                    let Some(placement) = nv.visible_placement(image.size, image.bearing, scroll)
-                    else {
-                        memory.learn(key, clipped);
-                        let bytes = image.pixels.capacity();
-                        if !deferred.is_empty()
-                            && bytes > DEFERRED_BYTES.saturating_sub(deferred_bytes)
-                        {
-                            continue;
-                        }
-                        let next = occurrences.get_or_insert_with(|| next_occurrences(glyphs));
-                        let mut later = next[i];
-                        while let Some(other) = glyphs.get(later) {
-                            if other
-                                .visible_placement(image.size, image.bearing, scroll)
-                                .is_some()
-                            {
-                                deferred_bytes += bytes;
-                                deferred.insert(key, image);
-                                break;
-                            }
-                            later = next[later];
-                        }
-                        continue;
-                    };
-
-                    let mut grew = false;
-                    let (ax, ay) = match self.packer.allocate(w, h) {
-                        Some(pos) => pos,
-                        None if self.atlas_size < self.max_size => {
-                            let size = (self.atlas_size * 2).max(w).max(h).min(self.max_size);
-                            self.replace_texture(size);
-                            may_repack = false;
-                            grew = true;
-                            self.packer
-                                .allocate(w, h)
-                                .expect("image fits fresh texture")
-                        }
-                        None => {
-                            if may_repack {
-                                may_repack = false;
-                                // Deferred images have no slots yet.
-                                let used: HashSet<_> = keys.iter().collect();
-                                if used.len() < self.glyph_cache.len() {
-                                    // Already prepared renderers keep the old binding.
-                                    self.replace_texture(self.atlas_size);
-                                    // Let clipped occurrences of this key pass
-                                    // without consuming the held pixels.
-                                    memory.learn(key, clipped);
-                                    deferred_bytes += image.pixels.capacity();
-                                    deferred.insert(key, image);
-                                    continue 'restart;
-                                }
-                            }
-                            // Even an empty stream must refuse replay if packing
-                            // dropped a glyph. A later record can reclaim space.
-                            log::warn!("Raster atlas exhausted, dropping glyph");
+                        RasterResult::Unavailable => {
+                            indices.insert(key, None);
                             unavailable = true;
                             continue;
                         }
-                    };
-
-                    queue.write_texture(
-                        wgpu::TexelCopyTextureInfo {
-                            texture: &self.atlas_texture,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d {
-                                x: ax as u32,
-                                y: ay as u32,
-                                z: 0,
-                            },
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        &to_rgba(&image),
-                        wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(w * 4),
-                            rows_per_image: None,
-                        },
-                        wgpu::Extent3d {
-                            width: w,
-                            height: h,
-                            depth_or_array_layers: 1,
-                        },
-                    );
-
-                    let is_color = image.color;
-                    let cached = CachedGlyph {
-                        atlas_x: ax,
-                        atlas_y: ay,
-                        atlas_w: w as u16,
-                        atlas_h: h as u16,
-                        placement_left: image.bearing[0],
-                        placement_top: image.bearing[1],
-                        is_color,
-                    };
-                    let _ = self.glyph_cache.insert(key.clone(), cached);
-                    if grew {
-                        continue 'restart;
-                    }
-                    (cached, placement)
+                    },
                 };
-
-                let color = if cached.is_color {
-                    // Color emoji: vertex color is alpha-only tint
-                    let a = nv.color[3];
-                    [a, a, a, a]
-                } else {
-                    // Mask glyph: vertex color is premultiplied RGBA
-                    let [r, g, b, a] = nv.color;
-                    [r * a, g * a, b * a, a]
-                };
-
-                // Only emitted vertices consume indices. A restart rebuilds
-                // these ranges alongside the vertices, without revisiting layout.
-                let index = instances.len() as u32;
-                if let Some(last) = runs.last_mut()
-                    && last.area == nv.area
-                    && last.before == nv.before
-                {
-                    last.range.end += 1;
-                } else {
-                    runs.push(RasterRun {
-                        area: nv.area,
-                        before: nv.before,
-                        range: index..index + 1,
-                    });
+                let [w, h] = image.size;
+                if w == 0 || h == 0 {
+                    memory.learn(key, ImageState::Never);
+                    continue;
                 }
-                keys.push(key.clone());
-                instances.push(RasterVertex {
-                    placement,
-                    size: [cached.atlas_w, cached.atlas_h],
-                    atlas_origin: [cached.atlas_x, cached.atlas_y],
-                    color,
-                    depth: nv.depth,
-                });
-            }
+                if !has_valid_layout(&image) {
+                    indices.insert(key, None);
+                    unavailable = true;
+                    continue;
+                }
+                // The limit is fixed for the device, so preparing again
+                // cannot help and the stream may replay without it.
+                if w.max(h) > self.max_size {
+                    log::warn!("Raster glyph {w}x{h} exceeds the atlas size limit");
+                    memory.learn(key, ImageState::Never);
+                    continue;
+                }
+                let clipped = ImageState::Clipped {
+                    size: image.size,
+                    bearing: image.bearing,
+                };
+                if nv
+                    .visible_placement(image.size, image.bearing, scroll)
+                    .is_none()
+                {
+                    memory.learn(key, clipped);
+                    let bytes = image.pixels.capacity();
+                    if !deferred.is_empty() && bytes > STAGING_BYTES.saturating_sub(deferred_bytes)
+                    {
+                        continue;
+                    }
+                    let next = occurrences.get_or_insert_with(|| next_occurrences(glyphs));
+                    let mut later = next[i];
+                    while let Some(other) = glyphs.get(later) {
+                        if other
+                            .visible_placement(image.size, image.bearing, scroll)
+                            .is_some()
+                        {
+                            deferred_bytes += bytes;
+                            deferred.insert(key, image);
+                            break;
+                        }
+                        later = next[later];
+                    }
+                    continue;
+                }
 
-            self.frame_used.extend(keys.iter().cloned());
-            memory.end_record();
-            return (instances, keys, unavailable);
+                let slot = append.allocate(w, h);
+                let bytes = image.pixels.capacity();
+                let bearing = image.bearing;
+                let color = image.color;
+                let pixels = if slot.is_none() && trigger.is_none() {
+                    trigger = Some(images.len());
+                    Some(image)
+                } else if bytes <= STAGING_BYTES - staged {
+                    staged += bytes;
+                    Some(image)
+                } else {
+                    // Spill only into unused space, never overwriting a live
+                    // slot. A replacement may have to ask for these pixels again.
+                    if let Some(pos) = slot {
+                        upload(queue, &self.atlas_texture, pos, &image);
+                    }
+                    None
+                };
+                (
+                    [w, h],
+                    Image {
+                        key,
+                        bearing,
+                        color,
+                        append: slot,
+                        pixels,
+                    },
+                )
+            };
+            indices.insert(key, Some(images.len()));
+            requests.push(Request {
+                size,
+                uses: 1,
+                resident: self.glyph_cache.contains_key(key),
+            });
+            images.push(info);
         }
+
+        if let Some(first) = trigger {
+            let mut score = Score::default();
+            for (request, image) in requests.iter().zip(&images) {
+                if image.append.is_some() {
+                    score.include(request);
+                }
+            }
+            if let Some(plan) =
+                planner::replacement(self.atlas_size, self.max_size, &requests, score, first)
+                && let Some(placed) =
+                    self.install_plan(queue, host, &requests, &images, score, plan)
+            {
+                return unavailable || placed < requests.len();
+            }
+        }
+        self.packer = append;
+        for (request, image) in requests.iter().zip(images) {
+            if request.resident {
+                continue;
+            }
+            if let Some(pos) = image.append {
+                if let Some(pixels) = &image.pixels {
+                    upload(queue, &self.atlas_texture, pos, pixels);
+                }
+                self.glyph_cache
+                    .insert(image.key.clone(), image.cached(request.size, pos));
+            }
+        }
+        unavailable || trigger.is_some()
+    }
+
+    // A replacement has a private binding until it actually beats append.
+    // Host pixels can be unavailable even when a slot was resident before.
+    fn install_plan(
+        &mut self,
+        queue: &Queue,
+        host: &mut impl TextHost<ImageKey = K>,
+        requests: &[Request],
+        images: &[Image<'_, K>],
+        append: Score,
+        mut plan: planner::Plan,
+    ) -> Option<usize> {
+        // A same-size repack that evicts other streams can make them evict
+        // us in turn. Keep the old growth policy in that case. The proposed
+        // slots stay valid and the open row gains the extra width.
+        if plan.packer.width == self.atlas_size && append.resident < self.glyph_cache.len() {
+            let size = (self.atlas_size * 2).min(self.max_size);
+            plan.packer.width = size;
+            plan.packer.height = size;
+        }
+        let texture = create_atlas_texture(&self.device, plan.packer.width);
+        let mut cache = HashMap::new();
+        let mut score = Score::default();
+        for ((request, image), slot) in requests.iter().zip(images).zip(plan.slots) {
+            let Some(pos) = slot else { continue };
+            let fetched;
+            let pixels = if let Some(pixels) = &image.pixels {
+                pixels
+            } else {
+                let RasterResult::Image(data) = host.raster_image(image.key) else {
+                    continue;
+                };
+                if data.size != request.size
+                    || data.bearing != image.bearing
+                    || data.color != image.color
+                    || !has_valid_layout(&data)
+                {
+                    continue;
+                }
+                fetched = data;
+                &fetched
+            };
+            upload(queue, &texture, pos, pixels);
+            cache.insert(image.key.clone(), image.cached(request.size, pos));
+            score.include(request);
+        }
+        if score <= append {
+            return None;
+        }
+        self.install_texture(texture);
+        self.glyph_cache = cache;
+        self.packer = plan.packer;
+        Some(score.keys)
     }
 
     pub fn bind_group(&self) -> &BindGroup {
@@ -631,17 +777,21 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
     }
 
     fn replace_texture(&mut self, new_size: u32) {
+        self.install_texture(create_atlas_texture(&self.device, new_size));
+        self.packer.reset(new_size, new_size);
+        self.glyph_cache.clear();
+    }
+
+    fn install_texture(&mut self, texture: wgpu::Texture) {
         self.generation += 1;
         self.frame_used.clear();
-        self.atlas_size = new_size;
-        self.atlas_texture = create_atlas_texture(&self.device, new_size);
+        self.atlas_size = texture.width();
+        self.atlas_texture = texture;
         self.atlas_view = self
             .atlas_texture
             .create_view(&wgpu::TextureViewDescriptor::default());
         self.bind_group =
             create_bind_group(&self.device, &self.bind_group_layout, &self.atlas_view);
-        self.packer.reset(new_size, new_size);
-        self.glyph_cache.clear();
     }
 }
 
