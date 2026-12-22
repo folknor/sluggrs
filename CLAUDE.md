@@ -1,12 +1,5 @@
 @AGENTS.md
 
-# Claude-side process
-
-Project knowledge - what sluggrs is, code structure, brokkr, profiling,
-lints, tech stack and version pins - lives in `AGENTS.md`: imported above
-for Claude, picked up natively by codex. This file holds what codex
-sessions never touch: git, bash rules, and Claude-harness specifics.
-
 ## More rules
 
 ### Memory rules
@@ -30,8 +23,6 @@ Do not use your Memory functionality. Durable context belongs in CLAUDE.md or th
 - Never commit markdown changes alone. Bundle them with upcoming code
   commits.
 - When committing other changes: always tag along dirty markdown files.
-  `.brokkr/` stays out of git entirely; bench results live in the bench
-  store.
 - Write substantive engineering-focused commit messages.
 - Has `Cargo.lock` changed? Commit it.
 - Never `git push` unless the user explicitly asks. Stop after the commit.

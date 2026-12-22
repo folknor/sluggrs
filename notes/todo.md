@@ -1,27 +1,5 @@
 # TODO
 
-## iced fork (branch `sluggrs` on `folknor/iced`)
-
-Cleanup opportunities in `wgpu/src/text.rs` - cryoglyph heritage and dual-pipeline leftovers.
-
-- [ ] **Arc\<RwLock\<TextAtlas\>\> friction** - write-locked during prepare, read-locked during render. RwLockReadGuard dies before RenderPass<'a>. Had to hoist lock to lib.rs + Pipeline::atlas() accessor. Cleaner with a callback pattern or pre-locked render context.
-- [ ] **Lazy raster vertex buffer** - Storage creates per-TextRenderer vertex + raster buffers. Most groups never see a non-vector glyph. Allocate raster buffer on first use.
-- [ ] **Dead SwashCache allocation** - atlas owns a persistent one now, but iced still creates one per frame for the `_cache` API param (ignored). Goes away with the API cleanup below.
-- [ ] **Inline prepare() free function** - thin wrapper that just calls renderer.prepare(). Existed for the old raster.prepare() call. Inline at its two call sites (State::prepare, Storage::prepare).
-- [ ] **Shared shift-or-invalidate** - vector and raster cache-hit paths both do integer-delta adjustments, duplicated. Vector adjusts screen_rect[0..1], raster adjusts physical.x/y. Unify.
-- [ ] **Remove unused `_encoder` and `_cache` params** - thread through 4 functions, never used. Cryoglyph API compat.
-- [ ] **Verify the buffer redraw lifecycle** - sluggrs' retained TextArea
-  cache requires `buffer.redraw() == false` to hit, but iced's cached
-  buffers (`graphics/src/text/cache.rs:45`) are never `set_redraw(false)`
-  after shaping, so retained reuse may never engage in production iced.
-  Verify and fix in the fork; the sluggrs-side occurrence-keyed cache
-  (shipped) only pays off once this is enabled. **deep review**
-- [ ] **Decorations field** - the fork constructed `TextArea` without
-  `decorations` when the decorations feature landed; it needs
-  `decorations: &[]`. Check whether that still holds at the fork's current
-  pin; otherwise it is folded into the iced#1 migration (explicit frame
-  sequencing, `package = "sluggrs-iced"`).
-
 ## Decorations (outline, shadow, ring, blur)
 
 Shipped. The open holes and recorded trade-offs:
@@ -119,15 +97,6 @@ worked out by hand against `RowPacker` and the restart loop in
   each prepare repacks and discards the other's. The output is right, but
   every frame allocates a full-size texture and rasterizes again. Needs
   multiple atlas pages.
-- [ ] **Clipped then visible in one cold prepare** - a key whose first
-  occurrence is clipped is requested again for a visible one. If the host
-  cannot produce it the second time, the glyph is missing until the next
-  prepare, which replay refusal forces. Indexing occurrences by key would
-  avoid it.
-- [ ] **core-api.md describes iced as using explicit frames** - the inspected
-  fork copy still calls `prepare` and renders cached uploads directly. Check
-  against the fork's current state when the iced#1 migration lands.
-
 ## CPU - Cold path
 
 Baseline: 92 glyphs, ~1.8ms cold prepare on RTX 3080.

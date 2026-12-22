@@ -27,6 +27,7 @@ struct Seed {
 struct Host {
     ready: bool,
     empty_image: Option<usize>,
+    one_shot_image: Option<usize>,
     /// Premultiplied RGBA8 images with no bearings, by key.
     images: HashMap<usize, ([u32; 2], Vec<[u8; 4]>)>,
     walks: usize,
@@ -91,7 +92,11 @@ impl TextHost for Host {
     }
 
     fn raster_image(&mut self, key: &usize) -> RasterResult {
+        let repeated = self.one_shot_image == Some(*key) && self.image_requests.contains(key);
         self.image_requests.push(*key);
+        if repeated {
+            return RasterResult::Unavailable;
+        }
         if self.empty_image == Some(*key) {
             return RasterResult::Empty;
         }
@@ -504,6 +509,41 @@ fn oversized_raster_is_settled_until_the_provider_changes() {
     gpu.record(&mut host, [area(&[mask(1)], None, 10.0)], |_| 0.5);
     gpu.finish();
     assert_eq!(host.image_requests, [1, 1]);
+}
+
+#[test]
+#[ignore = "Requires GPU or software renderer (wgpu adapter)"]
+fn clipped_then_visible_bitmap_uses_one_shot_image_in_paint_order() {
+    let mut gpu = Fixture::with_limit(1024);
+    let mut host = Host {
+        ready: true,
+        one_shot_image: Some(1),
+        ..Default::default()
+    };
+    gpu.atlas.set_raster_stamp(Some(RasterStamp {
+        namespace: 1,
+        generation: 0,
+    }));
+    // The first mask touches the right clip edge. Only the last occurrence
+    // draws, and it must cover the intervening white vector glyph.
+    gpu.atlas.begin_frame();
+    gpu.record(
+        &mut host,
+        [
+            area(&[mask(1)], None, 803.0),
+            area(&[seed('H', 2)], None, 10.0),
+            area(&[mask(1)], None, 10.0),
+        ],
+        |_| 0.5,
+    );
+    assert_eq!(host.image_requests, [1]);
+    assert_eq!(visible_white(&mut gpu), 0);
+
+    gpu.atlas.begin_frame();
+    gpu.renderer
+        .replay(&mut gpu.atlas, &gpu.viewport)
+        .expect("the visible occurrence was packed");
+    assert_eq!(visible_white(&mut gpu), 0);
 }
 
 #[test]

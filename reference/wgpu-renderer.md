@@ -122,7 +122,11 @@ record](performance.md) has the measured cost.
 Each renderer selects a raster pipeline for its multisample and depth/stencil
 settings. The texture and the cache of packed images remain shared. Bitmaps
 that share no area with the clip are culled before packing once bearings
-are known. If the texture is at its maximum size and stale entries occupy
+are known. On a cold miss with a clipped first occurrence, the renderer
+checks other placements of the same key. If any are visible, it packs the
+image immediately and emits vertices only at visible positions in paint
+order. Texture growth or repacking can still require another request.
+If the texture is at its maximum size and stale entries occupy
 space, packing can restart once with a fresh texture of the same size,
 keeping the image that triggered it. A stream that still cannot fit draws
 the glyphs that fit and refuses replay, allowing the next prepare to retry.
@@ -130,7 +134,8 @@ the glyphs that fit and refuses replay, allowing the next prepare to retry.
 Each renderer remembers the size and bearings of its clipped images, and
 which images are empty or exceed the device texture limit. A glyph that
 stays offscreen is therefore produced once and then culled without a
-request. Its pixels are not kept, so becoming visible costs another request.
+request. If all occurrences are clipped, becoming visible in a later prepare costs
+another request unless the image is already resident.
 This memory survives texture replacement, ends with the provider stamp and
 is bounded by the size of the renderer's stream without relying on `trim`.
 Empty and oversized images are settled results. They do not block replay,

@@ -79,7 +79,7 @@ The default `Atlas<()>` is `Send` and can be shared through a mutex.
   A changing working set near the limit can trigger compaction on successive
   trims. Growth eligibility uses the core's rounded capacity heuristic
   independently of the host's allocation policy.
-- iced uses the explicit frame API for the main and group atlases.
+- For hosts with main and group atlases, use one explicit frame per atlas.
   Standalone immediate prepare keeps a borrowed checkpoint per renderer
   until trim, so callers sharing the legacy usage epoch retain their
   existing semantics. Explicit and standalone prepare use the same border
@@ -111,12 +111,12 @@ The default `Atlas<()>` is `Send` and can be shared through a mutex.
 
 ## Wgpu renderer frame sequencing
 
-Per atlas (iced's main atlas and every group atlas alike), per frame:
+For each atlas using the explicit frame API:
 
 1. `begin_frame`.
 2. Every renderer sharing the atlas resolves its fills into the open frame.
-   A renderer whose prepared stream is reused WITHOUT prepare (iced's cached
-   upload path) replays its recorded dependency list into the open frame:
+   A renderer reusing a prepared stream without prepare must replay its
+   recorded dependency list into the open frame:
    fill keys and the (owner, kind) supplement REQUIREMENTS it needs - never
    concrete descriptor offsets. If the atlas compacted since the stream was
    built, the stream is invalid and the renderer must prepare again (render
