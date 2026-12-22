@@ -181,12 +181,11 @@ dominated by compositor/surface, not text math.
 
 ## Polish
 
-- [ ] Texture growth stress test with CJK, mixed fonts
-- [ ] **Unverified bold glyph artifacts** - a bottom artifact on bold `&`
-  and a bottom-left one on bold `a` were reported before the CPU line
-  perturbation was removed and the solver reworked, and never followed up.
-  Check whether they still reproduce (a `brokkr visual` scene with bold
-  `&` and `a`).
+- [x] Mixed CJK and Latin atlas growth matches a preallocated atlas in
+  `mixed_cjk_atlas_growth_matches_preallocated_render`.
+- [x] Bold `&` and `a` artifacts did not reproduce in `bold-joins` on an
+  RTX 3080 with Inter Bold at nine sizes from 12 to 256 px. The original
+  report did not specify the exact size.
 
 ### Parked
 

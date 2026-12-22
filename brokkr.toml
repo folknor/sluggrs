@@ -27,6 +27,13 @@ fonts = [
 ]
 
 [[sluggrs.snapshot]]
+id = "bold-joins"
+description = "Inter Bold at 12-256px, checking the bottom of & and lower-left bowl of a"
+fonts = [
+    "examples/fonts/InterVariable.ttf",
+]
+
+[[sluggrs.snapshot]]
 id = "thin-stems"
 description = "Roboto Thin at small sizes and several brightness levels (stem darkening gamma)"
 fonts = [

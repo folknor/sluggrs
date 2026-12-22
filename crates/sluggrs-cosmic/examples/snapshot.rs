@@ -130,6 +130,14 @@ fn scene(id: &str) -> Option<Vec<Block>> {
             Block::new(inter, 48.0, "Judge my vow, quick sphinx! 48px"),
             Block::new(roboto, 72.0, "Vexed zebras jump 72px"),
         ]),
+        // Inspect the bottom of '&' and lower-left bowl of 'a' for gaps.
+        // Repeating the pair samples different fractional glyph origins.
+        "bold-joins" => Some(
+            [12.0, 16.0, 24.0, 32.0, 48.0, 64.0, 96.0, 144.0, 256.0]
+                .into_iter()
+                .map(|size| Block::new(inter, size, "&a &a &a &a").weight(Weight::BOLD))
+                .collect(),
+        ),
         // Thin stems at small sizes, at several brightness levels: stem
         // darkening's gamma exponent depends on foreground brightness.
         "thin-stems" => Some(vec![
