@@ -1,12 +1,18 @@
 # TODO
 
+## Frame submission
+
+- [ ] **Unenforced encoder contract** - dropping preparation commands
+  can lose a blurred shadow or leave copied bitmap slots uninitialized
+  on later cache hits. Cover a skipped draw followed by replay, with
+  prepare and draw on separate encoders submitted in atlas order.
+  See [bitmap placement and replay](../reference/wgpu-renderer.md#bitmap-placement-and-replay).
+
 ## Decorations (outline, shadow, ring, blur)
 
 The [renderer reference](../reference/wgpu-renderer.md) describes the
 depth and narrow-border trade-offs and the required mask submission order.
 
-- [ ] **Unenforced encoder contract** - dropping the mask commands silently
-  loses the shadow. Enforcing submission would require host API changes.
 - [x] **Solid underlay overlap** - measured in `solid_underlay_coverage`.
   Peak excess at 0.25 px was 48/255 alpha. Use Ring for a disjoint edge.
   Solid retains its source-over behavior.
@@ -24,32 +30,44 @@ depth and narrow-border trade-offs and the required mask submission order.
   rectangles on the caller's encoder, including relocated images and
   spills with a slot. Preserve inactive streams when the expanded layout
   fits. Chained growth and immediate repacking pass one-shot pixel tests.
+- [ ] **Trim discards a fitting alternating set** - reproduced with a GPU
+  probe using eight 600x600 masks in a 2048 atlas. Record keys `0`,
+  `1..8`, `0`, `1..8` in successive frames, trimming after each draw.
+  Pixels matched, but the provider saw 15 requests instead of eight.
+  The one-key frame trips `RasterState::trim` at one of eight cached
+  keys. Add this case to `raster-pressure` and test a grace period that
+  still releases the large texture after sustained low use.
+- [x] **Reuse spare slots at the size limit** - ten masks competing for
+  nine slots went from 55 to 15 requests over 11 measured switches.
+  See [raster measurements](../reference/performance.md#raster-texture-copies-and-spare-slots-2026-12-22).
+- [ ] **Measure the cost of retaining spare images** - repeat the shared
+  workloads with cheap providers, many small glyphs and streams that
+  never return. Measure through queue completion. Check that unused
+  spare images expire at the next repack.
 - [Parked] Bitmap edges under a scaled `Resolution` (the demos' zoom) are cut
   at the quad, so a 1/256 px scroll step across a whole pixel can add or
   remove a visible edge pixel. Fixing it means computing filter support in
   framebuffer space, which needs the host's actual transform.
 - [ ] **Renderers can evict each other at the size limit** - when the
   bitmaps of two renderers sharing an atlas fit separately but not together,
-  each switch can still allocate a full-size texture. Spare slots keep
-  four of five images across switches in the ten-mask benchmark. Avoiding
-  the remaining replacement would require more capacity, such as multiple
-  atlas pages.
+  each switch can still allocate a full-size texture. Evaluate multiple
+  pages only if the remaining churn warrants the extra memory.
 
 ## CPU - Cold path
 
-Baseline: 92 glyphs, ~1.8ms cold prepare on RTX 3080.
-Mixed-locale baseline: 364 glyphs, ~4.6ms cold prepare (`brokkr bench email2`).
+The historical cold prepare timings include per-call encoder creation.
+Use a fresh baseline for `render`, `email` and `email2` after `9bf1372`.
 
 ### Additional cold-path items
 
 - [x] ~~**Split prepare_with_depth into two passes**~~ done in `f28ac87`
-  (three-pass split: classify areas → resolve misses → emit instances).
+  (three-pass split: classify areas -> resolve misses -> emit instances).
   Mono prep/commit seam (`prep::prepare_mono`, `text_atlas::commit_mono`)
   added in `e98d6d1`. Misses are now deduped before resolution.
 
 ## GPU - Shader
 
-Baseline: 11µs headless / 71µs windowed (RTX 3080, 92 glyphs). Windowed
+Baseline: 11us headless / 71us windowed (RTX 3080, 92 glyphs). Windowed
 dominated by compositor/surface, not text math.
 
 ### Profiling infrastructure (do first)
@@ -61,11 +79,11 @@ dominated by compositor/surface, not text math.
 
 ### Optimization targets
 
-- [ ] **Analytical AA / reduce 5x MSAA** - below 16ppem, shader runs
-  `render_single` 5 times (full curve evaluation each). Biggest GPU cost
-  at small text sizes. Evaluate curve intersection once and compute
-  coverage analytically, or reduce to 2 samples. Up to 3-4x GPU at small
-  ppem. Large effort.
+- [ ] **Small-size supersampling** - when enabled below 16 ppem,
+  `filtered_coverage` evaluates the center and four offset samples.
+  At 8 ppem and below the center has zero weight. Check generated code
+  and benchmark skipping that evaluation before exploring analytical AA.
+  Verify output across both blend thresholds.
 
 - [x] Audited the WGSL curve loops. Each fill ray reads one packed
   reference, then three words of control points only after the range tests.
@@ -100,9 +118,9 @@ dominated by compositor/surface, not text math.
 ## Future / Long-term
 
 - [x] ~~**Parallel cold glyph processing (rayon)**~~ - tried, doesn't pay
-  off. Per-glyph prep is ~13µs (extract_outline + build_bands + pack); rayon
+  off. Per-glyph prep is ~13us (extract_outline + build_bands + pack); rayon
   thread-pool init + coordination overhead exceeds the win even for the
-  email2 workload (367 distinct misses): cold went 4.6ms → 11.5ms with
+  email2 workload (367 distinct misses): cold went 4.6ms -> 11.5ms with
   `par_iter().map_init`. Mono prep+commit seam (`prep::prepare_mono`,
   `text_atlas::commit_mono`) was kept since it's parallel-ready, but the
   parallel iteration was reverted. Worth revisiting if individual glyphs
@@ -113,7 +131,7 @@ dominated by compositor/surface, not text math.
 
 - [ ] **Jacobian-based vertex dilation** - full MVP-aware half-pixel
   expansion. Only needed for rotation/non-uniform scaling. Harfbuzz:
-  `hb-gpu-vertex.wgsl:49-81`. **hb review**
+  `hb-gpu-vertex.wgsl`. **hb review**
 
 ## Polish
 
@@ -125,4 +143,4 @@ dominated by compositor/surface, not text math.
 
 ### Parked
 
-- [ ] Color multiplication - `/ 255.0` → `* INV_255`. Cleanup, not priority.
+- [ ] Color multiplication - `/ 255.0` -> `* INV_255`. Cleanup, not priority.
