@@ -1157,17 +1157,22 @@ fn to_rgba(image: &RasterImage) -> std::borrow::Cow<'_, [u8]> {
     if image.color && image.stride == row_bytes {
         return std::borrow::Cow::Borrowed(&image.pixels[..row_bytes * height]);
     }
-    let mut data = Vec::with_capacity(image.size[0] as usize * height * 4);
-    let table = (!image.color).then(|| &*MASK_PIXELS);
-    for pixels in image.pixels.chunks(image.stride).take(height) {
-        let pixels = &pixels[..row_bytes];
-        if let Some(table) = table {
-            for &alpha in pixels {
-                data.extend_from_slice(&table[usize::from(alpha)]);
-            }
-        } else {
-            data.extend_from_slice(pixels);
+    let rows = image.pixels.chunks(image.stride).take(height);
+    if !image.color {
+        let table = &*MASK_PIXELS;
+        let mut texels = Vec::with_capacity(row_bytes * height);
+        for row in rows {
+            texels.extend(
+                row[..row_bytes]
+                    .iter()
+                    .map(|&alpha| table[usize::from(alpha)]),
+            );
         }
+        return std::borrow::Cow::Owned(texels.into_flattened());
+    }
+    let mut data = Vec::with_capacity(row_bytes * height);
+    for row in rows {
+        data.extend_from_slice(&row[..row_bytes]);
     }
     std::borrow::Cow::Owned(data)
 }

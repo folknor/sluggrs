@@ -36,6 +36,9 @@ depth and narrow-border trade-offs and the required mask submission order.
   instead of 16. The GPU test checks pixels, replay and reclamation after
   a second light frame. The `shared_trim` workload in `raster-pressure`
   measures 11 switches after seeding key 0.
+- [ ] **Check mask upload cost after the trim fix** - the first A/B
+  showed slower records even before trim. Compare row-wise mask expansion
+  with the pre-trim baseline on both pressure and shared streams.
 - [x] **Reuse spare slots at the size limit** - ten masks competing for
   nine slots went from 55 to 15 requests over 11 measured switches.
   See [raster measurements](../reference/performance.md#raster-texture-copies-and-spare-slots-2026-12-22).
