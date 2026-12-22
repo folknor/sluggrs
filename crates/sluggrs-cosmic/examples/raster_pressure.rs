@@ -3,9 +3,12 @@
 //! Run with `brokkr bench raster-pressure`. The device limits the atlas to
 //! 2048x2048. The stream requests 64 visible 600x600 masks, of which only
 //! nine fit with gutters. After every prepare, submit and drain the queue.
-//! No draw pass is needed to exercise raster staging and texture uploads.
+//! Separate workloads measure incremental growth and alternating layouts on
+//! a shared atlas with a deterministic per-pixel provider. No draw pass is
+//! needed to exercise raster staging and texture uploads.
 
 use std::{
+    ops::Range,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -24,20 +27,21 @@ const VIEW_SIZE: u32 = 800;
 #[derive(Default)]
 struct Host {
     requests: usize,
+    expensive: bool,
 }
 
 impl TextHost for Host {
-    type Source = ();
+    type Source = Range<usize>;
     type RasterToken = usize;
     type ImageKey = usize;
 
-    fn visit_runs(&mut self, (): &(), visit: &mut dyn FnMut(Run<usize>)) {
+    fn visit_runs(&mut self, keys: &Range<usize>, visit: &mut dyn FnMut(Run<usize>)) {
         visit(Run {
             top: 0.0,
             height: MASK_SIZE as f32,
             baseline: 0.0,
             coverage: None,
-            glyphs: (0..DISTINCT)
+            glyphs: keys.clone()
                 .map(|key| Glyph {
                     face: 0,
                     id: u32::from(u16::MAX) + 1,
@@ -77,12 +81,26 @@ impl TextHost for Host {
 
     fn raster_image(&mut self, key: &usize) -> RasterResult {
         self.requests += 1;
+        let pixel_count = (MASK_SIZE * MASK_SIZE) as usize;
+        let pixels = if self.expensive {
+            (0..pixel_count)
+                .scan(*key as u32 + 1, |state, _| {
+                    // Stateful integer mixing models a repeatable decode cost.
+                    *state ^= *state << 13;
+                    *state ^= *state >> 17;
+                    *state ^= *state << 5;
+                    Some((*state >> 24) as u8)
+                })
+                .collect()
+        } else {
+            vec![128 + *key as u8; pixel_count]
+        };
         RasterResult::Image(RasterImage {
             size: [MASK_SIZE; 2],
             bearing: [0; 2],
             stride: MASK_SIZE as usize,
             color: false,
-            pixels: vec![128 + *key as u8; (MASK_SIZE * MASK_SIZE) as usize],
+            pixels,
         })
     }
 }
@@ -187,30 +205,7 @@ fn main() {
         );
         let mut encoder = device.create_command_encoder(&Default::default());
         let record_started = Instant::now();
-        renderer
-            .record_with_depth(
-                &queue,
-                &mut host,
-                &mut atlas,
-                &viewport,
-                [TextArea {
-                    source: &(),
-                    identity: None,
-                    left: 0.0,
-                    top: 0.0,
-                    scale: 1.0,
-                    bounds: TextBounds {
-                        left: 0,
-                        top: 0,
-                        right: VIEW_SIZE as i32,
-                        bottom: VIEW_SIZE as i32,
-                    },
-                    default_color: Color::rgb(255, 255, 255),
-                    decorations: &[],
-                }],
-                |_| 0.0,
-            )
-            .expect("record the pressure stream");
+        record(&queue, &mut host, &mut atlas, &mut renderer, &viewport, &(0..DISTINCT));
         let record_time = record_started.elapsed();
         atlas.finish_frame(&device, &queue, &mut encoder, [&mut renderer]);
         let before_submit = Memory::read();
@@ -234,7 +229,7 @@ fn main() {
         }
     }
 
-    eprintln!("elapsed_ms={:.2}", started.elapsed().as_secs_f64() * 1e3);
+    eprintln!("pressure_elapsed_ms={:.2}", started.elapsed().as_secs_f64() * 1e3);
     eprintln!("atlas_limit={ATLAS_LIMIT}");
     eprintln!("mask_size={MASK_SIZE}");
     eprintln!("distinct_images={DISTINCT}");
@@ -252,4 +247,82 @@ fn main() {
         warm_before_submit.report("warm_max_before_submit");
         warm_after_drain.report("warm_max_after_drain");
     }
+
+    let measure = |name: &str, frames: &[(usize, Range<usize>)], warmup| {
+        // Reset between workloads while keeping device and pipeline caches warm.
+        let mut atlas = TextAtlas::new(&device, &queue, &cache, wgpu::TextureFormat::Bgra8UnormSrgb);
+        atlas.set_raster_stamp(Some(RasterStamp { namespace: 0, generation: 0 }));
+        let mut renderers = [0, 1].map(|_| {
+            TextRenderer::new(&mut atlas, &device, wgpu::MultisampleState::default(), None)
+        });
+        let mut host = Host { expensive: true, ..Default::default() };
+        let mut requests = 0;
+        let mut record_time = Duration::ZERO;
+        let mut drained_time = Duration::ZERO;
+        for (index, (renderer, keys)) in frames.iter().enumerate() {
+            atlas.begin_frame();
+            let mut encoder = device.create_command_encoder(&Default::default());
+            let before_requests = host.requests;
+            let started = Instant::now();
+            let renderer = &mut renderers[*renderer];
+            record(&queue, &mut host, &mut atlas, renderer, &viewport, keys);
+            let record_elapsed = started.elapsed();
+            atlas.finish_frame(&device, &queue, &mut encoder, [renderer]);
+            drain(encoder);
+            if index >= warmup {
+                requests += host.requests - before_requests;
+                record_time += record_elapsed;
+                drained_time += started.elapsed();
+            }
+            atlas.trim();
+        }
+        let count = frames.len() - warmup;
+        eprintln!("{name}_frames={count}");
+        eprintln!("{name}_image_requests={requests}");
+        eprintln!("{name}_record_avg_us={:.2}", record_time.as_secs_f64() * 1e6 / count as f64);
+        eprintln!("{name}_drained_avg_us={:.2}", drained_time.as_secs_f64() * 1e6 / count as f64);
+    };
+    // One resident mask at 1024; three more force growth and all four fit.
+    measure("incremental_growth", &[(0, 0..1), (0, 0..4)], 1);
+    // The second renderer forces growth. Both sets can coexist at 2048.
+    let shared_fit: Vec<_> = (0..6).flat_map(|_| [(0, 0..1), (1, 1..5)]).collect();
+    measure("shared_fit", &shared_fit, 1);
+    // Each renderer fits, but their ten distinct masks cannot coexist.
+    let shared_full: Vec<_> = (0..6).flat_map(|_| [(0, 0..5), (1, 5..10)]).collect();
+    measure("shared_overflow", &shared_full, 1);
+    eprintln!("elapsed_ms={:.2}", started.elapsed().as_secs_f64() * 1e3);
+}
+
+fn record(
+    queue: &wgpu::Queue,
+    host: &mut Host,
+    atlas: &mut TextAtlas<usize>,
+    renderer: &mut TextRenderer<usize, usize>,
+    viewport: &Viewport,
+    keys: &Range<usize>,
+) {
+    renderer
+        .record_with_depth(
+            queue,
+            host,
+            atlas,
+            viewport,
+            [TextArea {
+                source: keys,
+                identity: None,
+                left: 0.0,
+                top: 0.0,
+                scale: 1.0,
+                bounds: TextBounds {
+                    left: 0,
+                    top: 0,
+                    right: VIEW_SIZE as i32,
+                    bottom: VIEW_SIZE as i32,
+                },
+                default_color: Color::rgb(255, 255, 255),
+                decorations: &[],
+            }],
+            |_| 0.0,
+        )
+        .expect("record the pressure stream");
 }
