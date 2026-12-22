@@ -2,7 +2,7 @@
 
 mod common;
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use sluggrs::outline;
 use sluggrs::renderer::{
@@ -27,6 +27,8 @@ struct Seed {
 struct Host {
     ready: bool,
     empty_image: Option<usize>,
+    /// Premultiplied RGBA8 images with no bearings, by key.
+    images: HashMap<usize, ([u32; 2], Vec<[u8; 4]>)>,
     walks: usize,
     image_requests: Vec<usize>,
     origins: Vec<[i32; 2]>,
@@ -93,6 +95,15 @@ impl TextHost for Host {
         if self.empty_image == Some(*key) {
             return RasterResult::Empty;
         }
+        if let Some((size, pixels)) = self.images.get(key) {
+            return RasterResult::Image(RasterImage {
+                size: *size,
+                bearing: [0, 0],
+                stride: size[0] as usize * 4,
+                color: true,
+                pixels: pixels.concat(),
+            });
+        }
         RasterResult::Image(RasterImage {
             size: [700, 700],
             bearing: [-3, 20],
@@ -109,6 +120,7 @@ struct Fixture {
     atlas: TextAtlas<usize>,
     renderer: TextRenderer<usize, usize>,
     viewport: Viewport,
+    samples: u32,
 }
 
 impl Fixture {
@@ -153,6 +165,7 @@ impl Fixture {
             atlas,
             renderer,
             viewport,
+            samples: multisample.count,
         }
     }
 
@@ -345,11 +358,18 @@ fn render_frame(gpu: &mut Fixture) -> Vec<[u8; 4]> {
     gpu.atlas
         .finish_frame(&gpu.device, &gpu.queue, &mut encoder, [&mut gpu.renderer]);
     let Resolution { width, height } = gpu.viewport.resolution();
-    let pixels = common::render_bgra(&gpu.device, &gpu.queue, encoder, width, height, |pass| {
-        gpu.renderer
-            .render(&gpu.atlas, &gpu.viewport, pass)
-            .expect("render");
-    });
+    let pixels = common::render_bgra(
+        &gpu.device,
+        &gpu.queue,
+        encoder,
+        [width, height],
+        gpu.samples,
+        |pass| {
+            gpu.renderer
+                .render(&gpu.atlas, &gpu.viewport, pass)
+                .expect("render");
+        },
+    );
     gpu.atlas.trim();
     pixels
 }
@@ -386,6 +406,7 @@ fn raster_pipeline_matches_each_renderer_on_a_shared_atlas() {
         wgpu::MultisampleState::default(),
         None,
     );
+    gpu.samples = 1;
     let mut host = Host {
         ready: true,
         ..Default::default()
@@ -587,6 +608,132 @@ fn clipped_bitmaps_cannot_displace_visible_ones_at_capacity() {
         .replay(&mut gpu.atlas, &gpu.viewport)
         .expect("visible stream replays");
     gpu.finish();
+}
+
+/// Draw one bitmap at (10, 30) in a small viewport with the given scroll.
+fn draw_bitmap(gpu: &mut Fixture, host: &mut Host, key: usize, scroll: [f32; 2]) -> Vec<[u8; 4]> {
+    let resolution = Resolution {
+        width: 64,
+        height: 48,
+    };
+    gpu.viewport.update(&gpu.queue, resolution);
+    gpu.viewport.set_scroll_offset(&gpu.queue, scroll);
+    gpu.atlas.begin_frame();
+    gpu.record(host, [area(&[mask(key)], None, 10.0)], |_| 0.5);
+    render_frame(gpu)
+}
+
+#[test]
+#[ignore = "Requires GPU or software renderer (wgpu adapter)"]
+fn fractional_scroll_translates_bitmaps_over_transparency() {
+    // Alpha for each texel. Every size has an edge on each side of the
+    // filter, down to a single texel that is all edge.
+    let images: [([u32; 2], &[u8]); 5] = [
+        ([1, 1], &[255]),
+        ([1, 3], &[255, 40, 200]),
+        ([3, 1], &[255, 40, 200]),
+        ([2, 2], &[255, 0, 90, 180]),
+        ([4, 3], &[128; 12]),
+    ];
+    let mut host = Host {
+        ready: true,
+        ..Default::default()
+    };
+    for (key, (size, alpha)) in images.iter().enumerate() {
+        let pixels = alpha.iter().map(|&a| [a; 4]).collect();
+        host.images.insert(key, (*size, pixels));
+    }
+    for count in [1, 4] {
+        let mut gpu = Fixture::with_options(
+            1024,
+            wgpu::MultisampleState {
+                count,
+                ..Default::default()
+            },
+        );
+        gpu.atlas.set_raster_stamp(Some(RasterStamp {
+            namespace: 1,
+            generation: 0,
+        }));
+        for (key, (size, alpha)) in images.iter().enumerate() {
+            for scroll in [
+                [0.0, 0.0],
+                [3.0, -2.0],
+                [0.25, 0.0],
+                [-0.25, 0.0],
+                [0.0, 0.5],
+                [0.25, -0.75],
+                // The smallest and largest phase, where a tap is easily lost.
+                [1.0 / 256.0, 0.0],
+                [0.0, 255.0 / 256.0],
+            ] {
+                let actual = draw_bitmap(&mut gpu, &mut host, key, scroll);
+                for (i, pixel) in actual.iter().enumerate() {
+                    // Overlap of this pixel with each translated texel.
+                    let [x, y] = [(i % 64) as f32, (i / 64) as f32];
+                    let mut expected = 0.0;
+                    for (t, &a) in alpha.iter().enumerate() {
+                        let u = (t as u32 % size[0]) as f32 + 10.0 + scroll[0];
+                        let v = (t as u32 / size[0]) as f32 + 30.0 + scroll[1];
+                        let overlap =
+                            (1.0 - (x - u).abs()).max(0.0) * (1.0 - (y - v).abs()).max(0.0);
+                        expected += overlap * f32::from(a);
+                    }
+                    let got = f32::from(pixel[3]);
+                    assert!(
+                        (got - expected).abs() <= 1.0
+                            && (expected > 0.0 || got == 0.0)
+                            && (expected < 0.9 || got > 0.0),
+                        "{count}x, image {key}, scroll {scroll:?}, pixel ({x}, {y}): \
+                         alpha {got}, expected {expected}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "Requires GPU or software renderer (wgpu adapter)"]
+fn bitmap_pixels_do_not_depend_on_atlas_position() {
+    let glyph = vec![[255, 0, 0, 255], [0, 64, 0, 64], [0, 0, 255, 255]];
+    // Drawn first, each of these moves the glyph somewhere else: flush with
+    // the right edge, a row down, and into a texture that is not a power of
+    // two wide.
+    let fillers = [[1020, 1], [1023, 5], [1, 2500]];
+    let new = || {
+        let mut gpu = Fixture::new();
+        gpu.atlas.set_raster_stamp(Some(RasterStamp {
+            namespace: 1,
+            generation: 0,
+        }));
+        gpu
+    };
+    let mut host = Host {
+        ready: true,
+        ..Default::default()
+    };
+    host.images.insert(0, ([3, 1], glyph));
+    for (i, size) in fillers.iter().enumerate() {
+        let pixels = vec![[255; 4]; (size[0] * size[1]) as usize];
+        host.images.insert(i + 1, (*size, pixels));
+    }
+    for scroll in [
+        [0.0, 0.0],
+        [0.25, 0.0],
+        [0.0, -0.375],
+        [129.0 / 65536.0, 0.6],
+        [255.0 / 256.0, 1.0 / 256.0],
+    ] {
+        let control = draw_bitmap(&mut new(), &mut host, 0, scroll);
+        assert!(control.iter().any(|p| p[3] > 0));
+        for (i, size) in fillers.iter().enumerate() {
+            let mut gpu = new();
+            draw_bitmap(&mut gpu, &mut host, i + 1, scroll);
+            let moved = draw_bitmap(&mut gpu, &mut host, 0, scroll);
+            assert!(control == moved, "scroll {scroll:?} after {size:?}");
+        }
+    }
 }
 
 #[test]

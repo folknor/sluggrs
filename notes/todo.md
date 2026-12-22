@@ -110,16 +110,10 @@ worked out by hand against `RowPacker` and the restart loop in
   with the caller's encoder still open. But submitting inside `record` can
   run completion callbacks synchronously while iced holds its atlas and
   font-system locks, so the caller should control that submission.
-- [ ] **Edge pixels depend on atlas position** - at fractional scroll, a
-  glyph packed against the texture border clamps to its edge texel, while
-  one packed elsewhere filters into the transparent gutter (coverage 1
-  versus 0.75 at a 0.25 px offset). Any repack can move a glyph between the
-  two. Fix in `raster_text.wgsl` by making the exterior transparent
-  everywhere: interpolate the local texel coordinate `u` with origin and
-  size `n` passed flat, sample at `clamp(u, 0.5, n - 0.5)`, and multiply by
-  `clamp(min(u, n - u) + 0.5, 0, 1)` for each axis. That equals bilinear
-  filtering against a transparent border, down to one-texel glyphs. Test
-  1x1, 1xN, Nx1, masks and translucent color at fractional scroll.
+- [Parked] Bitmap edges under a scaled `Resolution` (the demos' zoom) are cut
+  at the quad, so a 1/256 px scroll step across a whole pixel can add or
+  remove a visible edge pixel. Fixing it means computing filter support in
+  framebuffer space, which needs the host's actual transform.
 - [ ] **Renderers can evict each other at the size limit** - when the
   bitmaps of two renderers sharing an atlas fit separately but not together,
   each prepare repacks and discards the other's. The output is right, but

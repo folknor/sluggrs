@@ -6,8 +6,9 @@ pub struct Resolution {
     pub height: u32,
 }
 
-/// Controls the visible area of the text. Any text outside of the visible
-/// area will be clipped.
+/// Controls the visible area of the text. Glyphs entirely outside it are
+/// culled. Partially visible glyphs draw in full, so set a scissor rect to
+/// clip them at the edge.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TextBounds {
     pub left: i32,

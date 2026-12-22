@@ -25,10 +25,11 @@ const INITIAL_ATLAS_SIZE: u32 = 1024;
 #[repr(C)]
 #[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct RasterVertex {
-    pub screen_pos: [f32; 2],
-    pub screen_size: [f32; 2],
-    pub atlas_pos: [f32; 2],
-    pub atlas_size: [f32; 2],
+    /// Top left corner before scroll, modulo 2^32. The shader's addition
+    /// wraps too, so every position that is visible comes out right.
+    pub placement: [i32; 2],
+    pub size: [u16; 2],
+    pub atlas_origin: [u16; 2],
     pub color: [f32; 4],
     pub depth: f32,
 }
@@ -44,19 +45,17 @@ pub(crate) struct NonVectorGlyph<K> {
 }
 
 impl<K> NonVectorGlyph<K> {
-    fn visible_rect(
+    /// The bitmap's corner before scroll, or `None` if it is clipped.
+    fn visible_placement(
         &self,
         size: [u32; 2],
         bearing: [i32; 2],
         scroll: [f32; 2],
-    ) -> Option<[f32; 4]> {
-        let rect = [
-            self.placement.origin[0] as f32 + bearing[0] as f32,
-            self.placement.origin[1] as f32 - bearing[1] as f32,
-            size[0] as f32,
-            size[1] as f32,
-        ];
-        raster_rect_visible(rect, scroll, self.clip_bounds).then_some(rect)
+    ) -> Option<[i32; 2]> {
+        let [x, y] = self.placement.origin.map(i64::from);
+        let placement = [x + i64::from(bearing[0]), y - i64::from(bearing[1])];
+        raster_visible(placement, size, scroll, self.clip_bounds)
+            .then_some(placement.map(|v| v as i32))
     }
 }
 
@@ -227,24 +226,16 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
 
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("raster text bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        multisampled: false,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    },
-                    count: None,
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    multisampled: false,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
                 },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
+                count: None,
+            }],
         });
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -260,8 +251,7 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
         let atlas_size = INITIAL_ATLAS_SIZE.min(max_size);
         let atlas_texture = create_atlas_texture(device, atlas_size);
         let atlas_view = atlas_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let sampler = create_sampler(device);
-        let bind_group = create_bind_group(device, &bind_group_layout, &atlas_view, &sampler);
+        let bind_group = create_bind_group(device, &bind_group_layout, &atlas_view);
 
         Self {
             shader,
@@ -308,34 +298,29 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
                     step_mode: wgpu::VertexStepMode::Instance,
                     attributes: &[
                         wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Float32x2,
+                            format: wgpu::VertexFormat::Sint32x2,
                             offset: 0,
                             shader_location: 0,
                         },
                         wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Float32x2,
+                            format: wgpu::VertexFormat::Uint16x2,
                             offset: 8,
                             shader_location: 1,
                         },
                         wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Float32x2,
-                            offset: 16,
+                            format: wgpu::VertexFormat::Uint16x2,
+                            offset: 12,
                             shader_location: 2,
                         },
                         wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Float32x2,
-                            offset: 24,
+                            format: wgpu::VertexFormat::Float32x4,
+                            offset: 16,
                             shader_location: 3,
                         },
                         wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Float32x4,
+                            format: wgpu::VertexFormat::Float32,
                             offset: 32,
                             shader_location: 4,
-                        },
-                        wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Float32,
-                            offset: 48,
-                            shader_location: 5,
                         },
                     ],
                 })],
@@ -395,20 +380,20 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
 
             for nv in glyphs {
                 let key = &nv.placement.key;
-                let (cached, [x, y, w_f, h_f]) = if let Some(&cached) = self.glyph_cache.get(key) {
+                let (cached, placement) = if let Some(&cached) = self.glyph_cache.get(key) {
                     let size = [cached.atlas_w.into(), cached.atlas_h.into()];
                     let bearing = [cached.placement_left, cached.placement_top];
-                    let Some(rect) = nv.visible_rect(size, bearing, scroll) else {
+                    let Some(placement) = nv.visible_placement(size, bearing, scroll) else {
                         // The texture may be replaced before the next lookup.
                         memory.learn(key, ImageState::Clipped { size, bearing });
                         continue;
                     };
-                    (cached, rect)
+                    (cached, placement)
                 } else {
                     match memory.recall(key) {
                         Some(ImageState::Never) => continue,
                         Some(ImageState::Clipped { size, bearing })
-                            if nv.visible_rect(size, bearing, scroll).is_none() =>
+                            if nv.visible_placement(size, bearing, scroll).is_none() =>
                         {
                             continue;
                         }
@@ -450,7 +435,8 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
                     };
                     // The host can supply unknown coverage. Once we have the
                     // bearings, cull before a clipped image takes atlas space.
-                    let Some(rect) = nv.visible_rect(image.size, image.bearing, scroll) else {
+                    let Some(placement) = nv.visible_placement(image.size, image.bearing, scroll)
+                    else {
                         memory.learn(key, clipped);
                         continue;
                     };
@@ -529,7 +515,7 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
                     if grew {
                         continue 'restart;
                     }
-                    (cached, rect)
+                    (cached, placement)
                 };
 
                 let color = if cached.is_color {
@@ -542,7 +528,6 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
                     [r * a, g * a, b * a, a]
                 };
 
-                let atlas_f = self.atlas_size as f32;
                 // Only emitted vertices consume indices. A restart rebuilds
                 // these ranges alongside the vertices, without revisiting layout.
                 let index = instances.len() as u32;
@@ -560,13 +545,9 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
                 }
                 keys.push(key.clone());
                 instances.push(RasterVertex {
-                    screen_pos: [x, y],
-                    screen_size: [w_f, h_f],
-                    atlas_pos: [
-                        cached.atlas_x as f32 / atlas_f,
-                        cached.atlas_y as f32 / atlas_f,
-                    ],
-                    atlas_size: [w_f / atlas_f, h_f / atlas_f],
+                    placement,
+                    size: [cached.atlas_w, cached.atlas_h],
+                    atlas_origin: [cached.atlas_x, cached.atlas_y],
                     color,
                     depth: nv.depth,
                 });
@@ -615,30 +596,41 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
         self.atlas_view = self
             .atlas_texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        let sampler = create_sampler(&self.device);
-        self.bind_group = create_bind_group(
-            &self.device,
-            &self.bind_group_layout,
-            &self.atlas_view,
-            &sampler,
-        );
+        self.bind_group =
+            create_bind_group(&self.device, &self.bind_group_layout, &self.atlas_view);
         self.packer.reset(new_size, new_size);
         self.glyph_cache.clear();
     }
 }
 
-/// CPU-side visibility test for a raster quad. Scroll is added here (the
-/// shader adds the same uniform to the emitted, unscrolled `screen_pos`),
-/// while `clip_bounds` stays in fixed screen coordinates. The quad has no
-/// padding, so it must share a positive area with the clip to draw anything.
-fn raster_rect_visible(rect: [f32; 4], scroll: [f32; 2], clip_bounds: [i32; 4]) -> bool {
-    let [x, y, width, height] = rect;
-    // Add in the shader's order so both round alike.
-    let overlaps = |start: f32, size: f32, scroll: f32, low: i32, high: i32| {
-        (start + scroll).max(low as f32) < (start + size + scroll).min(high as f32)
-    };
-    overlaps(x, width, scroll[0], clip_bounds[0], clip_bounds[2])
-        && overlaps(y, height, scroll[1], clip_bounds[1], clip_bounds[3])
+/// Split scroll into whole pixels and a phase in [0, 1), rounded to 1/256
+/// pixel. Every operation is exact after the rounding, so the vertex shader
+/// arrives at the same values from the same uniform.
+fn split_scroll(scroll: f32) -> (f32, f32) {
+    let steps = (scroll * 256.0).round_ties_even();
+    let whole = (steps * 0.00390625).floor();
+    (whole, (steps - whole * 256.0) * 0.00390625)
+}
+
+/// CPU-side visibility test for a raster quad, on the whole pixels that the
+/// shader covers. `placement` excludes scroll, while `clip_bounds` stays in
+/// fixed screen coordinates. Sharing only an edge with the clip draws nothing.
+fn raster_visible(
+    placement: [i64; 2],
+    size: [u32; 2],
+    scroll: [f32; 2],
+    clip_bounds: [i32; 4],
+) -> bool {
+    (0..2).all(|axis| {
+        let (whole, phase) = split_scroll(scroll[axis]);
+        // The shader needs the whole part as an i32. This also rejects NaN.
+        if !(-2_147_483_648.0..2_147_483_648.0).contains(&whole) {
+            return false;
+        }
+        let start = placement[axis] + whole as i64;
+        let end = start + i64::from(size[axis]) + i64::from(phase > 0.0);
+        start.max(clip_bounds[axis].into()) < end.min(clip_bounds[axis + 2].into())
+    })
 }
 
 fn create_atlas_texture(device: &Device, size: u32) -> wgpu::Texture {
@@ -658,34 +650,18 @@ fn create_atlas_texture(device: &Device, size: u32) -> wgpu::Texture {
     })
 }
 
-fn create_sampler(device: &Device) -> wgpu::Sampler {
-    device.create_sampler(&wgpu::SamplerDescriptor {
-        label: Some("raster text sampler"),
-        mag_filter: wgpu::FilterMode::Linear,
-        min_filter: wgpu::FilterMode::Linear,
-        ..Default::default()
-    })
-}
-
 fn create_bind_group(
     device: &Device,
     layout: &BindGroupLayout,
     view: &wgpu::TextureView,
-    sampler: &wgpu::Sampler,
 ) -> BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("raster text bind group"),
         layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::Sampler(sampler),
-            },
-        ],
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::TextureView(view),
+        }],
     })
 }
 
@@ -736,7 +712,7 @@ fn to_rgba(image: &RasterImage) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ImageMemory, ImageState, RowPacker, raster_rect_visible};
+    use super::{ImageMemory, ImageState, RowPacker, raster_visible, split_scroll};
 
     #[test]
     fn exact_fit_needs_no_trailing_gutter_and_failed_allocations_consume_nothing() {
@@ -751,21 +727,62 @@ mod tests {
 
     #[test]
     fn raster_culling_applies_scroll_to_position_not_clip() {
-        let rect = [100.0, 100.0, 10.0, 10.0];
+        let visible = |scroll, clip| raster_visible([100, 100], [10, 10], scroll, clip);
         let clip = [0, 0, 50, 50];
         // Off-clip without scroll, brought into view by negative scroll.
-        assert!(!raster_rect_visible(rect, [0.0, 0.0], clip));
-        assert!(raster_rect_visible(rect, [-60.0, -60.0], clip));
+        assert!(!visible([0.0, 0.0], clip));
+        assert!(visible([-60.0, -60.0], clip));
         // Pushed out the other side by enough scroll.
-        assert!(!raster_rect_visible(rect, [-111.0, -60.0], clip));
+        assert!(!visible([-111.0, -60.0], clip));
         // Touching an edge covers nothing. A fraction inside it does.
-        assert!(!raster_rect_visible(rect, [-110.0, -60.0], clip));
-        assert!(raster_rect_visible(rect, [-109.75, -60.0], clip));
-        assert!(!raster_rect_visible(rect, [-50.0, -60.0], clip));
-        assert!(raster_rect_visible(rect, [-50.25, -60.0], clip));
+        assert!(!visible([-110.0, -60.0], clip));
+        assert!(visible([-109.75, -60.0], clip));
+        assert!(!visible([-50.0, -60.0], clip));
+        assert!(visible([-50.25, -60.0], clip));
         // Empty and inverted clips hide everything.
-        assert!(!raster_rect_visible(rect, [0.0, 0.0], [105, 0, 105, 200]));
-        assert!(!raster_rect_visible(rect, [0.0, 0.0], [108, 0, 102, 200]));
+        assert!(!visible([0.0, 0.0], [105, 0, 105, 200]));
+        assert!(!visible([0.0, 0.0], [108, 0, 102, 200]));
+        assert!(!visible([f32::NAN, 0.0], [0, 0, 200, 200]));
+        assert!(!visible([f32::INFINITY, 0.0], [0, 0, 200, 200]));
+    }
+
+    #[test]
+    fn raster_culling_keeps_small_positions_from_large_terms() {
+        let clip = [0, 0, 50, 50];
+        let far = 1_i64 << 24;
+        let scroll = [-(far as f32), 0.0];
+        assert!(raster_visible([far, 0], [1, 1], scroll, clip));
+        assert!(!raster_visible([far - 1, 0], [1, 1], scroll, clip));
+        // Less than half a step does not reach the clip, half a pixel does.
+        let left = [-1024, 0];
+        assert!(!raster_visible(
+            left,
+            [1024, 1],
+            [2.0_f32.powi(-16), 0.0],
+            clip
+        ));
+        assert!(raster_visible(left, [1024, 1], [0.5, 0.0], clip));
+    }
+
+    #[test]
+    fn scroll_splits_into_whole_pixels_and_a_nonnegative_phase() {
+        for (scroll, whole, phase) in [
+            (0.0, 0.0, 0.0),
+            (3.0, 3.0, 0.0),
+            (-3.0, -3.0, 0.0),
+            (0.25, 0.0, 0.25),
+            (-0.25, -1.0, 0.75),
+            (-1e-10, 0.0, 0.0),
+            // Ties go to the even step on both sides of zero.
+            (1.0 / 512.0, 0.0, 0.0),
+            (-1.0 / 512.0, 0.0, 0.0),
+            (3.0 / 512.0, 0.0, 2.0 / 256.0),
+            (-3.0 / 512.0, -1.0, 254.0 / 256.0),
+            (511.0 / 512.0, 1.0, 0.0),
+            (16_777_216.0, 16_777_216.0, 0.0),
+        ] {
+            assert_eq!(split_scroll(scroll), (whole, phase), "scroll {scroll}");
+        }
     }
 
     fn record(memory: &mut ImageMemory<usize>, keys: std::ops::Range<usize>) -> usize {

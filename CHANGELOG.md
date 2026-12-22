@@ -19,6 +19,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Bitmaps larger than the device texture limit are skipped for good.
 - Offscreen bitmap glyphs no longer take atlas space, and are rasterized
   once instead of on every prepare.
+- Bitmap glyphs at fractional scroll offsets keep both edges, and look the
+  same wherever they are packed in the atlas.
 - Wide blurred shadows split into tiles that fit the device texture limit.
 - The wgpu renderer now draws raster fallback glyphs in submission order.
   Previously, a bitmap could cover later vector text and its decorations,

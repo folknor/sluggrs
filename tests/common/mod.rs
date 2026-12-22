@@ -171,7 +171,7 @@ pub fn render_coverage(
     });
 
     let encoder = device.create_command_encoder(&Default::default());
-    let pixels = render_bgra(device, queue, encoder, 1, 1, |pass| {
+    let pixels = render_bgra(device, queue, encoder, [1, 1], 1, |pass| {
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &params_bg, &[]);
         pass.set_bind_group(1, &glyph_bg, &[]);
@@ -181,31 +181,39 @@ pub fn render_coverage(
     f32::from(pixels[0][3]) / 255.0
 }
 
-/// Draw offscreen and return tightly packed BGRA pixels in row order.
+/// Draw offscreen and return tightly packed BGRA pixels in row order,
+/// resolved from a multisampled attachment when `samples` is above one.
 pub fn render_bgra(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     mut encoder: wgpu::CommandEncoder,
-    width: u32,
-    height: u32,
+    [width, height]: [u32; 2],
+    samples: u32,
     draw: impl FnOnce(&mut wgpu::RenderPass<'_>),
 ) -> Vec<[u8; 4]> {
     let stride = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-    let target = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("GPU regression target"),
-        size: wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Bgra8UnormSrgb,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
+    let attachment = |sample_count, usage| {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("GPU regression target"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | usage,
+            view_formats: &[],
+        })
+    };
+    let target = attachment(1, wgpu::TextureUsages::COPY_SRC);
     let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
+    let multisampled = (samples > 1).then(|| {
+        attachment(samples, wgpu::TextureUsages::empty())
+            .create_view(&wgpu::TextureViewDescriptor::default())
+    });
     let readback = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("GPU regression readback"),
         size: u64::from(stride) * u64::from(height),
@@ -216,8 +224,8 @@ pub fn render_bgra(
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("GPU regression pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &target_view,
-                resolve_target: None,
+                view: multisampled.as_ref().unwrap_or(&target_view),
+                resolve_target: multisampled.as_ref().map(|_| &target_view),
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                     store: wgpu::StoreOp::Store,

@@ -103,7 +103,19 @@ atlas with `set_raster_stamp`. Changes invalidate raster replay and force
 fresh production. Raster texture replacement also invalidates replay of
 streams built against the old texture. A prepared draw owns the texture
 binding used for its vertices. Viewport scroll shifts and clips the bitmap
-after placement and leaves subpixel quantization alone.
+after placement and leaves the host's subpixel quantization alone.
+
+The renderer rounds scroll to 1/256 pixel for bitmaps and filters them
+bilinearly over a transparent background. The quad covers whole pixels, so
+at a fractional position it spans one more pixel per axis and the filter
+alone attenuates the edges, also under MSAA. Culling uses the same extent.
+The quad's pixels all go through the caller's depth and stencil state,
+including those with only a partial contribution. The atlas position of a
+bitmap never affects its pixels. The translation itself relies on one
+renderer pixel being one framebuffer pixel. A host that scales `Resolution`
+against its target gets bilinear magnification with edges cut at the quad,
+and interpolation error can shift the weights of a partly clipped bitmap
+thousands of pixels wide by one step.
 
 Each renderer selects a raster pipeline for its multisample and depth/stencil
 settings. The texture and the cache of packed images remain shared. Bitmaps
@@ -173,6 +185,9 @@ its instances carry the unbounded clip. The scissor is per fragment, so it
 clips partially visible glyphs exactly, and cached renders go through the
 same pass with the same scissor. Unlike cryoglyph there are no texture
 coordinates to crop: the fragment shader evaluates curves analytically.
+Raster fallback follows the same rule. Its quads are not cropped to
+`TextBounds` either, so a scissor wider than the bounds shows the rest of a
+partially visible bitmap.
 
 The cost is fragment work on the off-screen part of a partially visible
 quad, which is negligible for ordinary text and only grows for very large
