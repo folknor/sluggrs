@@ -28,8 +28,9 @@ cryoglyph in iced.
 - `crates/sluggrs-cosmic/examples/` - Demos, profiling binaries, benchmarks
   and the snapshot target
 - `tests/` - Core and renderer tests (GPU-only tests are ignored by default)
-- `reference/` - `core-api.md` (the core contract and GPU ABI) and
-  `wgpu-renderer.md` (the renderer and iced facade contracts)
+- `reference/` - `core-api.md` (the core contract and GPU ABI),
+  `wgpu-renderer.md` (the renderer and iced facade contracts), and
+  `performance.md` (measured numbers over time, with their conditions)
 - `docs/public/` - the README screenshot
 - `research/` (gitignored) - reference checkouts and docs: Slug reference
   shaders, fontations, cosmic-text, cryoglyph, glyphon, vello, mesa,

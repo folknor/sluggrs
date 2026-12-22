@@ -115,7 +115,9 @@ bitmap never affects its pixels. The translation itself relies on one
 renderer pixel being one framebuffer pixel. A host that scales `Resolution`
 against its target gets bilinear magnification with edges cut at the quad,
 and interpolation error can shift the weights of a partly clipped bitmap
-thousands of pixels wide by one step.
+thousands of pixels wide by one step. The shader reads one texel per pixel
+at whole-pixel positions and four otherwise. The [performance
+record](performance.md) has the measured cost.
 
 Each renderer selects a raster pipeline for its multisample and depth/stencil
 settings. The texture and the cache of packed images remain shared. Bitmaps
