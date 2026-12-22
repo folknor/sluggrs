@@ -8,6 +8,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Glyph fills and outlines now agree at band boundaries. Diagonal edges
+  retain the same antialiasing coverage when mirrored.
+- Subpixel stems keep their fill when decorated with a ring, and small
+  glyphs have room for the outer antialiasing samples.
+- Raster fallback uses each renderer's multisample and depth/stencil
+  settings when several renderers share an atlas.
+- A full raster atlas can reclaim stale entries. A frame missing bitmaps
+  due to capacity limits now requires fresh preparation before reuse.
+- Wide blurred shadows split into tiles that fit the device texture limit.
 - The wgpu renderer now draws raster fallback glyphs in submission order.
   Previously, a bitmap could cover later vector text and its decorations,
   even across text areas in the same renderer.

@@ -44,6 +44,15 @@ raster glyphs remain undecorated. The renderer batches adjacent compatible
 fills and preserves the same ordering on replay. Depth and stencil tests
 still apply.
 
+A blurred shadow composites once per depth partition, split into tiles
+when the mask including Gaussian support exceeds the device texture
+limit. Composite rectangles meet without overlap. Source masks overlap
+by the kernel margins with one more texel at internal edges for bilinear
+sampling. Each tile stays on the original sampling grid. Preparation
+returns `DecorationError::BlurTooLarge` if the clipped area would require
+more than four tiles along either axis at the requested sigma. This bounds
+allocation on devices whose texture limit is close to the kernel diameter.
+
 Run top, run height, baseline and glyph positions use finite layout pixels.
 Glyph y is relative to the run baseline and increases downward. Run and
 glyph coverage bounds are source-relative and must conservatively include
@@ -96,10 +105,19 @@ streams built against the old texture. A prepared draw owns the texture
 binding used for its vertices. Viewport scroll shifts and clips the bitmap
 after placement and leaves subpixel quantization alone.
 
+Each renderer selects a raster pipeline for its multisample and depth/stencil
+settings. The texture and glyph cache remain shared. Fully clipped bitmaps
+are culled before packing once bearings are known. If the texture is at
+its maximum size and stale entries occupy space, packing can restart once
+with a fresh texture of the same size. A stream that still cannot fit draws
+the glyphs that fit and refuses replay, allowing the next prepare to retry.
+
 The cosmic facade binds an atlas to one `FontSystem` and its database.
 It maps fontdb IDs to renderer face IDs, derives `wght` when the face has
 that axis and maps `FAKE_ITALIC` to synthetic italic. The facade keeps
 cosmic's `LayoutGlyph::physical` and `SwashCache` for raster production.
+Swash color outlines are already premultiplied. The facade only multiplies
+straight bitmap RGB by alpha before handing it to the renderer.
 Swash's ambiguous `None` is treated as unavailable so it can be retried.
 Vector placement uses cosmic's continuous glyph position in layout
 pixels: x plus the x shaping offset times the glyph font size, and y
