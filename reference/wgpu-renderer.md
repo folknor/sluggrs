@@ -221,8 +221,10 @@ per visible key. An image kept this way must be drawn again to qualify
 for another spare slot. Partial layouts reserve all space for visible work.
 
 The renderer copies retained rectangles directly between textures, including
-images already uploaded into unused append slots. Copying only occupied
-rectangles keeps fresh uploads intact. A chain of replacements retains both
+images already uploaded into unused append slots. Consecutive rectangles
+can share a copy if they line up along a full edge with a one-pixel gutter
+in both layouts. A copy can include that gutter but never crosses a wider
+gap that could contain a fresh upload. A chain of replacements retains both
 ends of each copy until encoding in record order, independent of renderer
 finish order. Earlier draws keep their bindings. A replacement invalidates
 replay against the previous generation.

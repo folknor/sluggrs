@@ -4,6 +4,64 @@ Measured numbers over time, with the conditions they were measured under.
 Entries describe the commits they name and are not updated when the code
 moves on. Add a new entry instead.
 
+## Spare raster copies and small text, 2026-12-22
+
+Measured on Linux with a Ryzen 9 5900X and RTX 3080.
+
+### Spare raster slots
+
+`brokkr bench --rounds 8 --commit f14d8ba --commit 9ad0dcc raster-pressure`
+(invocation `b5b3bbae`) compared a control with optional spare copies
+disabled against retention with adjacent copies combined. Both builds
+still copy visible resident slots. The control lives on the local
+`bench/no-spare-20261222` branch. To reproduce it from `b854d77`, omit
+the call to `fill_spare_slots` and its helper.
+
+Each process seeds a 2048-limited atlas and switches streams 11 times.
+The provider fills square masks with a constant byte. Returning streams
+alternate between two fixed sets. Disjoint streams use fresh keys on every
+switch. Times are medians of the 11-frame means per process, from recording
+through queue completion without a draw. Requests exclude the seed frame.
+
+| Stream | Masks per frame | Requests off / on | Off (us) | On (us) |
+| --- | ---: | ---: | ---: | ---: |
+| Returning 600 px | 5 | 55 / 15 | 1439 | 799 |
+| Returning 96 px | 225 | 2475 / 315 | 2319 | 985 |
+| Returning 32 px | 1950 | 21450 / 2510 | 7857 | 2356 |
+| Disjoint 600 px | 5 | 55 / 55 | 1444 | 1491 |
+| Disjoint 96 px | 225 | 2475 / 2475 | 2337 | 2520 |
+| Disjoint 32 px | 1950 | 21450 / 21450 | 7893 | 8353 |
+
+All eight pairs favored retention for each returning size. Disjoint streams
+paid 3-8% for speculative copies. Uniform masks in stable order favor
+combining copies. Mixed dimensions and shuffled order may merge less often.
+
+An earlier six-round comparison of `f14d8ba` and `b854d77` (invocation
+`2400d41f`) used one copy per image. Returning 32 px masks took 16549 us
+with retention versus 7799 us without it, even though CPU recording fell
+from 4192 to 1066 us. Queue completion exposed the extra copy cost.
+
+### Small text coverage
+
+`brokkr bench --rounds 8 --commit b854d77 --commit 9bf7c15 gpu`
+(invocation `1bd4bd51`) measured skipping the center sample when its
+weight is zero. GPU timestamps cover the full 1920x1080 offscreen pass
+including the clear. Each case draws 52 rows of text shaped at 16 ppem
+and scaled to the target size. The cases run interleaved with five warmup
+frames and 50 timed frames each. Values are medians of process medians.
+
+| Size (ppem) | Before (us) | After (us) |
+| ---: | ---: | ---: |
+| 6 | 277.50 | 223.49 |
+| 8 | 365.57 | 292.86 |
+| 8.25 | 377.86 | 377.86 |
+| 15.75 | 571.39 | 571.14 |
+| 16 | 130.05 | 129.02 |
+
+All eight pairs improved at 6 and 8 ppem. The original single-line
+16 ppem case measured 10.24 us in both builds. The expanded benchmark
+changes total wall time, so use the per-case GPU metrics for comparisons.
+
 ## Raster trim and mask uploads, 2026-12-22
 
 `brokkr bench --rounds 12 --commit a19b383 --commit 353af73 raster-pressure`

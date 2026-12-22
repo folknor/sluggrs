@@ -46,8 +46,12 @@ depth and narrow-border trade-offs and the required mask submission order.
   See [raster measurements](../reference/performance.md#raster-texture-copies-and-spare-slots-2026-12-22).
 - [x] **Measure spare images** - individual copies helped returning
   600 px masks but cost more than reloading cheap 32 and 96 px masks.
-- [ ] **Combine adjacent raster copies** - compare row and column copies
-  against disabling spare retention for returning and disjoint streams.
+- [x] **Combine adjacent raster copies** - returning masks at 32, 96
+  and 600 px beat disabled retention through queue completion in all
+  eight pairs. See [spare raster slots](../reference/performance.md#spare-raster-slots).
+- [ ] **Limit speculative copies on low reuse** - disjoint streams paid
+  3-8% for unused copies. Measure mixed sizes and shuffled order before
+  tuning the policy. Check the cost of missing a return after a gap.
 - [Parked] Bitmap edges under a scaled `Resolution` (the demos' zoom) are cut
   at the quad, so a 1/256 px scroll step across a whole pixel can add or
   remove a visible edge pixel. Fixing it means computing filter support in
@@ -86,6 +90,7 @@ dominated by compositor/surface, not text math.
 - [x] **Small-size supersampling** - skipping the zero-weight center at
   8 ppem and below saved about 20% at 6 and 8 ppem. Edge coverage passed
   on both sides of the blend thresholds with AA on and off.
+  See [small text coverage](../reference/performance.md#small-text-coverage).
 
 - [x] Audited the WGSL curve loops. Each fill ray reads one packed
   reference, then three words of control points only after the range tests.

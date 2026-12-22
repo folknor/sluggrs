@@ -168,8 +168,11 @@ For each atlas using the explicit frame API:
 - Atlas pressure during color upload is `Overflow`, never folded into
   `NotVector`.
 - Coverage policy for color: Params bit 0 (SMALL_SIZE_AA) enables the 4-tap
-  supersample blend below 16 ppem for mono and color alike; stem darkening
-  is mono-only and also gated by bit 0. For color the filtering is
+  supersample blend below 16 ppem for mono and color alike. At 8 ppem
+  and below, only the four offset taps contribute. Above 8 ppem the
+  center weight rises smoothly to one at 16 ppem. With bit 0 clear,
+  only the center is sampled. Stem darkening is mono-only and also
+  gated by bit 0. For color the filtering is
   PER LAYER: each DRAW's coverage is supersampled and blended by ppem first,
   then composited source-over in command order. Glyph opacity is applied
   once after compositing.
