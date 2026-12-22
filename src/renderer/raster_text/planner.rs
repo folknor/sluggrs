@@ -85,15 +85,24 @@ impl ClosedRows {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    Rows,
+    TallestFirst,
+    WidestFirst,
+}
+
 impl Plan {
-    fn simulate(size: u32, requests: &[Request], order: &[usize], first_fit: bool) -> Self {
+    fn simulate(size: u32, requests: &[Request], order: &[usize], layout: Layout) -> Self {
         let mut packer = RowPacker::new(size, size);
         let mut slots = vec![None; requests.len()];
         let mut score = Score::default();
-        let mut rows = first_fit.then(|| ClosedRows::new(size, order.len()));
+        let columns = layout == Layout::WidestFirst;
+        let mut rows = (layout != Layout::Rows).then(|| ClosedRows::new(size, order.len()));
         for &i in order {
             let request = &requests[i];
             let [w, h] = request.size;
+            let (w, h) = if columns { (h, w) } else { (w, h) };
             if w > size || h > size {
                 continue;
             }
@@ -107,15 +116,76 @@ impl Plan {
                     closed.close(previous);
                 }
             }
-            if slot.is_some() {
+            if let Some((x, y)) = slot {
                 score.include(request);
-                slots[i] = slot;
+                slots[i] = Some(if columns { (y, x) } else { (x, y) });
             }
         }
+        packer.columns = columns;
         Self {
             packer,
             slots,
             score,
+        }
+    }
+}
+
+/// Try corners that do not share a row or column. Only used for at most
+/// six images after the ordinary passes fail. Limit search work by both
+/// depth and number of placements. A new rectangle can start
+/// at the left edge or just after a placed one. Lower it onto the highest
+/// occupied texel in its horizontal span, leaving a gutter.
+fn try_corners(
+    requests: &[Request],
+    slots: &mut [Option<Slot>],
+    score: Score,
+    best: &mut Plan,
+    budget: &mut usize,
+) {
+    let side = best.packer.width;
+    for (i, request) in requests.iter().enumerate() {
+        let [w, h] = request.size;
+        if slots[i].is_some() || w > side || h > side {
+            continue;
+        }
+        for j in 0..=slots.len() {
+            let x = if j == slots.len() {
+                0
+            } else if let Some((left, _)) = slots[j] {
+                u32::from(left) + requests[j].size[0] + 1
+            } else {
+                continue;
+            };
+            if x + w > side {
+                continue;
+            }
+            let mut y = 0;
+            for (placed, &slot) in requests.iter().zip(slots.iter()) {
+                if let Some((left, top)) = slot {
+                    let left = u32::from(left);
+                    if left <= x + w && x <= left + placed.size[0] {
+                        y = y.max(u32::from(top) + placed.size[1] + 1);
+                    }
+                }
+            }
+            if y + h > side {
+                continue;
+            }
+            *budget -= 1;
+            slots[i] = Some((x as u16, y as u16));
+            let mut next = score;
+            next.include(request);
+            if next > best.score {
+                best.score = next;
+                best.slots.copy_from_slice(slots);
+            }
+            if *budget > 0 && best.score.keys < requests.len() {
+                try_corners(requests, slots, next, best, budget);
+            }
+            slots[i] = None;
+            if *budget == 0 || best.score.keys == requests.len() {
+                return;
+            }
         }
     }
 }
@@ -134,17 +204,37 @@ pub(super) fn replacement(
     if append.keys == requests.len() {
         return None;
     }
+    // With uniform dimensions and weight, a full grid is unbeatable.
+    // Include the trailing gutter in both the glyph and atlas dimensions.
+    // Each top-left position must occupy a separate grid cell or overlap.
+    let first = &requests[0];
+    let [w, h] = first.size;
+    let capacity = ((limit + 1) / (w + 1)) * ((limit + 1) / (h + 1));
+    if append.keys == capacity as usize
+        && requests
+            .iter()
+            .all(|r| r.size == first.size && r.uses == first.uses)
+    {
+        return None;
+    }
     let paint: Vec<_> = (0..requests.len()).collect();
     let mut trigger_first = paint.clone();
     trigger_first[..=trigger].rotate_right(1);
     let mut tallest = paint.clone();
     tallest.sort_unstable_by_key(|&i| (Reverse(requests[i].size[1]), i));
-    let mut frequent = paint.clone();
+    let mut widest = paint.clone();
+    widest.sort_unstable_by_key(|&i| (Reverse(requests[i].size[0]), i));
+
     let area = |i: usize| {
         let [w, h] = requests[i].size;
         u64::from(w) * u64::from(h)
     };
-    frequent.sort_unstable_by_key(|&i| (Reverse(requests[i].uses), area(i), i));
+    // With equal use counts this order is identical to smallest-first.
+    let frequent = requests.iter().any(|r| r.uses != first.uses).then(|| {
+        let mut order = paint.clone();
+        order.sort_unstable_by_key(|&i| (Reverse(requests[i].uses), area(i), i));
+        order
+    });
     let mut smallest = paint.clone();
     smallest.sort_unstable_by_key(|&i| (area(i), i));
 
@@ -161,7 +251,7 @@ pub(super) fn replacement(
     let mut doubling = current;
     let mut size = current;
     loop {
-        let reserved = Plan::simulate(size, requests, &trigger_first, false);
+        let reserved = Plan::simulate(size, requests, &trigger_first, Layout::Rows);
         if size == growth
             && size < limit
             && let Some(next) = reserved.slots.iter().position(Option::is_none)
@@ -171,19 +261,51 @@ pub(super) fn replacement(
             trigger_first[..=next].rotate_right(1);
         }
         let orders = [
-            (&paint, false),
-            (&tallest, true),
-            (&frequent, false),
-            (&smallest, false),
-        ];
-        for plan in std::iter::once(reserved).chain(
-            orders
-                .into_iter()
-                .map(|(order, first_fit)| Plan::simulate(size, requests, order, first_fit)),
-        ) {
+            (&paint, Layout::Rows),
+            (&tallest, Layout::TallestFirst),
+            (&widest, Layout::WidestFirst),
+        ]
+        .into_iter()
+        .chain(frequent.iter().map(|order| (order, Layout::Rows)))
+        .chain(std::iter::once((&smallest, Layout::Rows)));
+        for plan in std::iter::once(reserved)
+            .chain(orders.map(|(order, layout)| Plan::simulate(size, requests, order, layout)))
+        {
             if plan.score > score {
                 score = plan.score;
                 best = Some(plan);
+                if score.keys == requests.len() {
+                    return best;
+                }
+            }
+        }
+        const CORNER_LIMIT: usize = 6;
+        if requests.len() <= CORNER_LIMIT {
+            let mut candidate = Plan {
+                packer: RowPacker::new(size, size),
+                slots: vec![None; requests.len()],
+                score,
+            };
+            let mut budget = 512;
+            try_corners(
+                requests,
+                &mut [None; CORNER_LIMIT][..requests.len()],
+                Score::default(),
+                &mut candidate,
+                &mut budget,
+            );
+            if candidate.score > score {
+                // Reserve the bounding box as a single open row so future
+                // appends can safely use the space to its right or below.
+                for (request, slot) in requests.iter().zip(&candidate.slots) {
+                    if let Some((x, y)) = *slot {
+                        let p = &mut candidate.packer;
+                        p.cursor_x = p.cursor_x.max(u32::from(x) + request.size[0] + 1);
+                        p.row_height = p.row_height.max(u32::from(y) + request.size[1] + 1);
+                    }
+                }
+                score = candidate.score;
+                best = Some(candidate);
                 if score.keys == requests.len() {
                     return best;
                 }

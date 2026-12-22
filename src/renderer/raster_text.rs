@@ -169,10 +169,14 @@ use planner::{Request, Score, Slot};
 
 #[cfg(test)]
 mod packing_tests;
+#[cfg(test)]
+mod quality_tests;
 
 /// Simple row-packing atlas allocator.
 #[derive(Clone)]
 struct RowPacker {
+    // A square atlas packed in columns keeps its cursor in transposed space.
+    columns: bool,
     width: u32,
     height: u32,
     cursor_x: u32,
@@ -183,6 +187,7 @@ struct RowPacker {
 impl RowPacker {
     fn new(width: u32, height: u32) -> Self {
         Self {
+            columns: false,
             width,
             height,
             cursor_x: 0,
@@ -192,6 +197,14 @@ impl RowPacker {
     }
 
     fn allocate(&mut self, w: u32, h: u32) -> Option<(u16, u16)> {
+        if self.columns {
+            self.allocate_row(h, w).map(|(x, y)| (y, x))
+        } else {
+            self.allocate_row(w, h)
+        }
+    }
+
+    fn allocate_row(&mut self, w: u32, h: u32) -> Option<(u16, u16)> {
         if w == 0 || h == 0 || w > self.width || h > self.height {
             return None;
         }
@@ -212,11 +225,7 @@ impl RowPacker {
     }
 
     fn reset(&mut self, width: u32, height: u32) {
-        self.width = width;
-        self.height = height;
-        self.cursor_x = 0;
-        self.cursor_y = 0;
-        self.row_height = 0;
+        *self = Self::new(width, height);
     }
 }
 

@@ -195,10 +195,15 @@ planning.
 
 If any append fails, the renderer compares that partial layout with fresh
 layouts at the current size and larger sizes up to the device limit. It tries
-paint order, the image that triggered growth first, tallest first with reuse
-of earlier rows, most occurrences first and smallest area first. It considers
-both doubling and the size required by each successive growth trigger.
-This search can miss a feasible layout.
+paint order, the growth trigger first, tallest first with reuse of earlier
+rows, widest first with reuse of earlier columns, most occurrences first and
+smallest area first. Columns transpose the allocation coordinates only.
+For up to six keys, if those passes miss a full layout, the planner tries
+up to 512 placements per size at corners of already placed rectangles.
+It considers both doubling and the size required by each successive growth
+trigger. A full grid of equal-size images with equal use counts needs no
+search if it already reaches the device limit's capacity. The search can
+still miss feasible layouts.
 
 The score counts visible occurrences, then distinct visible keys, then
 previously resident keys among those placed. A tie preserves the current

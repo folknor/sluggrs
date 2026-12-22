@@ -607,6 +607,10 @@ fn raster_packing_draws_all_feasible_streams_with_one_shot_images() {
         (2048, &[[900, 100], [1200, 700], [800, 1500]][..]),
         (2048, &[[900, 700], [1200, 100], [800, 1500]][..]),
         (1024, &[[600, 510], [600, 509], [400, 508], [400, 507]][..]),
+        // Scaled versions of column and corner cases from the small-board
+        // audit. Each side including its trailing gutter scales by 170.
+        (1024, &[[679, 1019], [339, 509], [339, 509]][..]),
+        (1024, &[[679, 339], [509, 509], [339, 339], [509, 339]][..]),
     ] {
         let mut gpu = packing_fixture(limit);
         let mut host = packing_host(sizes);
