@@ -393,10 +393,39 @@ impl<K> Replacement<'_, K> {
     }
 }
 
+type CopyRegion = (Slot, Slot, [u32; 2]);
+
+// Consecutive slots may move together. Only span the one-pixel gutter
+// shared by both layouts, never a hole that might contain a fresh upload.
+fn add_copy(regions: &mut Vec<CopyRegion>, src: Slot, dst: Slot, size: [u32; 2]) {
+    if let Some((old_src, old_dst, extent)) = regions.last_mut() {
+        let adjacent = |a: u16, b: u16, length: u32| u32::from(a) + length + 1 == u32::from(b);
+        if extent[1] == size[1]
+            && old_src.1 == src.1
+            && old_dst.1 == dst.1
+            && adjacent(old_src.0, src.0, extent[0])
+            && adjacent(old_dst.0, dst.0, extent[0])
+        {
+            extent[0] += size[0] + 1;
+            return;
+        }
+        if extent[0] == size[0]
+            && old_src.0 == src.0
+            && old_dst.0 == dst.0
+            && adjacent(old_src.1, src.1, extent[1])
+            && adjacent(old_dst.1, dst.1, extent[1])
+        {
+            extent[1] += size[1] + 1;
+            return;
+        }
+    }
+    regions.push((src, dst, size));
+}
+
 struct AtlasCopies {
     source: wgpu::Texture,
     destination: wgpu::Texture,
-    regions: Vec<(Slot, Slot, [u32; 2])>,
+    regions: Vec<CopyRegion>,
 }
 
 /// Shared raster GPU resources, owned by `TextAtlas`.
@@ -912,7 +941,7 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
             // already written into the old texture's unused space.
             if let (Some(src), Some(dst), None) = (image.append, slot, &image.pixels) {
                 let size = replacement.requests[i].size;
-                regions.push((src, dst, size));
+                add_copy(&mut regions, src, dst, size);
                 cache.insert(image.key.clone(), image.cached(size, dst));
             }
         }
@@ -921,7 +950,12 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
             for (key, glyph) in &self.glyph_cache {
                 if !cache.contains_key(key) {
                     let pos = (glyph.atlas_x, glyph.atlas_y);
-                    regions.push((pos, pos, [glyph.atlas_w.into(), glyph.atlas_h.into()]));
+                    add_copy(
+                        &mut regions,
+                        pos,
+                        pos,
+                        [glyph.atlas_w.into(), glyph.atlas_h.into()],
+                    );
                 }
             }
             self.glyph_cache.extend(cache);
@@ -950,7 +984,7 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
         &self,
         packer: &mut RowPacker,
         cache: &mut HashMap<K, CachedGlyph>,
-        regions: &mut Vec<(Slot, Slot, [u32; 2])>,
+        regions: &mut Vec<CopyRegion>,
     ) {
         let mut spare: Vec<_> = self
             .glyph_cache
@@ -963,7 +997,7 @@ impl<K: Clone + Eq + Hash> RasterState<K> {
             let mut glyph = glyph;
             let size = [glyph.atlas_w.into(), glyph.atlas_h.into()];
             if let Some(pos) = packer.allocate(size[0], size[1]) {
-                regions.push(((glyph.atlas_x, glyph.atlas_y), pos, size));
+                add_copy(regions, (glyph.atlas_x, glyph.atlas_y), pos, size);
                 (glyph.atlas_x, glyph.atlas_y) = pos;
                 glyph.carried = true;
                 cache.insert(key.clone(), glyph);
@@ -1180,6 +1214,31 @@ fn to_rgba(image: &RasterImage) -> std::borrow::Cow<'_, [u8]> {
 #[cfg(test)]
 mod tests {
     use super::{ImageMemory, ImageState, RowPacker, raster_visible, split_scroll};
+
+    #[test]
+    fn raster_copies_only_join_matching_runs_in_both_textures() {
+        use super::add_copy;
+
+        let mut regions = Vec::new();
+        add_copy(&mut regions, (0, 2), (7, 8), [3, 4]);
+        add_copy(&mut regions, (4, 2), (11, 8), [2, 4]);
+        add_copy(&mut regions, (7, 2), (14, 8), [5, 4]);
+        assert_eq!(regions, [((0, 2), (7, 8), [12, 4])]);
+        add_copy(&mut regions, (0, 7), (7, 13), [12, 2]);
+        assert_eq!(regions, [((0, 2), (7, 8), [12, 7])]);
+
+        for (src, dst, size) in [
+            ((13, 2), (21, 8), [2, 7]),  // destination gap
+            ((14, 2), (20, 8), [2, 7]),  // source gap
+            ((13, 2), (20, 8), [2, 6]),  // different heights
+            ((13, 2), (20, 9), [2, 7]),  // shifted destination
+            ((0, 10), (7, 16), [11, 2]), // different widths
+        ] {
+            let mut separate = regions.clone();
+            add_copy(&mut separate, src, dst, size);
+            assert_eq!(separate, [regions[0], (src, dst, size)]);
+        }
+    }
 
     #[test]
     fn uploads_preserve_all_mask_values_and_skip_row_padding() {
